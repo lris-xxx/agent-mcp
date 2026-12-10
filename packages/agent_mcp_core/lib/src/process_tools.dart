@@ -22,6 +22,9 @@ class Win32ProcessJobGuard {
 
   int _jobHandle = 0;
   bool _initialized = false;
+  int Function(int, int, int)? _openProcess;
+  int Function(int, int)? _assignToJob;
+  int Function(int)? _closeHandle;
 
   Win32ProcessJobGuard._();
 
@@ -29,22 +32,17 @@ class Win32ProcessJobGuard {
     if (!Platform.isWindows || pid <= 0) return;
     try {
       _ensureInitialized();
-      if (_jobHandle == 0) return;
-      final kernel32 = ffi.DynamicLibrary.open('kernel32.dll');
-      final openProcess = kernel32.lookupFunction<
-          ffi.IntPtr Function(ffi.Uint32, ffi.Int32, ffi.Uint32),
-          int Function(int, int, int)>('OpenProcess');
-      final assignToJob = kernel32.lookupFunction<
-          ffi.Int32 Function(ffi.IntPtr, ffi.IntPtr),
-          int Function(int, int)>('AssignProcessToJobObject');
-      final closeHandle = kernel32.lookupFunction<
-          ffi.Int32 Function(ffi.IntPtr), int Function(int)>('CloseHandle');
-
+      if (_jobHandle == 0 ||
+          _openProcess == null ||
+          _assignToJob == null ||
+          _closeHandle == null) {
+        return;
+      }
       // PROCESS_SET_QUOTA (0x0100) | PROCESS_TERMINATE (0x0001)
-      final hProc = openProcess(0x0101, 0, pid);
+      final hProc = _openProcess!(0x0101, 0, pid);
       if (hProc != 0) {
-        assignToJob(_jobHandle, hProc);
-        closeHandle(hProc);
+        _assignToJob!(_jobHandle, hProc);
+        _closeHandle!(hProc);
       }
     } catch (_) {}
   }
@@ -65,6 +63,14 @@ class Win32ProcessJobGuard {
           int Function(int, int, ffi.Pointer<ffi.Uint8>, int)>(
         'SetInformationJobObject',
       );
+      _openProcess = kernel32.lookupFunction<
+          ffi.IntPtr Function(ffi.Uint32, ffi.Int32, ffi.Uint32),
+          int Function(int, int, int)>('OpenProcess');
+      _assignToJob = kernel32.lookupFunction<
+          ffi.Int32 Function(ffi.IntPtr, ffi.IntPtr),
+          int Function(int, int)>('AssignProcessToJobObject');
+      _closeHandle = kernel32.lookupFunction<
+          ffi.Int32 Function(ffi.IntPtr), int Function(int)>('CloseHandle');
 
       final hJob = createJob(ffi.nullptr, ffi.nullptr);
       if (hJob == 0) return;
@@ -252,39 +258,87 @@ class ProcessManager {
     );
     _procs[id] = mp;
 
-    // Coalesce high-frequency stdout/stderr pipe chunks (e.g. uvicorn logs)
-    // into 50ms batches so decodeBytesSmart + line splitting never starves the
-    // main Isolate event loop or Flutter UI frames.
-    final pendingBytes = BytesBuilder(copy: false);
-    Timer? flushTimer;
-    void flushPendingBytes() {
-      flushTimer?.cancel();
-      flushTimer = null;
-      if (pendingBytes.isEmpty) return;
-      final chunk = pendingBytes.takeBytes();
-      mp.appendChunk(decodeBytesSmart(chunk));
-    }
+    // Coalesce stdout and stderr separately into 50ms batches and split on newline
+    // boundaries whenever possible so multi-byte UTF-8/GBK characters are never
+    // sliced across chunks and stdout/stderr never interleave mid-line.
+    StreamSubscription<List<int>> listenPipe(
+      Stream<List<int>> stream,
+      Completer<void> doneCompleter,
+      void Function(void Function()) registerFinalFlush,
+    ) {
+      final pending = BytesBuilder(copy: false);
+      Timer? flushTimer;
 
-    void onBytes(List<int> chunk) {
-      if (chunk.isEmpty) return;
-      pendingBytes.add(chunk);
-      if (pendingBytes.length >= 65536) {
-        flushPendingBytes();
-      } else {
-        flushTimer ??= Timer(
-          const Duration(milliseconds: 50),
-          flushPendingBytes,
-        );
+      void flush({bool forceAll = false}) {
+        flushTimer?.cancel();
+        flushTimer = null;
+        if (pending.isEmpty) return;
+        final raw = pending.takeBytes();
+        if (forceAll || raw.length >= 65536) {
+          mp.appendChunk(decodeBytesSmart(raw));
+          return;
+        }
+        var lastNl = -1;
+        for (var i = raw.length - 1; i >= 0; i--) {
+          if (raw[i] == 10) {
+            lastNl = i;
+            break;
+          }
+        }
+        if (lastNl >= 0) {
+          mp.appendChunk(decodeBytesSmart(raw.sublist(0, lastNl + 1)));
+          if (lastNl + 1 < raw.length) {
+            pending.add(raw.sublist(lastNl + 1));
+          }
+        } else {
+          // No newline yet (e.g. interactive prompt); flush cleanly as complete chunk
+          mp.appendChunk(decodeBytesSmart(raw));
+        }
       }
+
+      registerFinalFlush(() => flush(forceAll: true));
+
+      return stream.listen(
+        (chunk) {
+          if (chunk.isEmpty) return;
+          pending.add(chunk);
+          if (pending.length >= 65536) {
+            flush(forceAll: false);
+          } else {
+            flushTimer ??= Timer(
+              const Duration(milliseconds: 50),
+              () => flush(forceAll: false),
+            );
+          }
+        },
+        onDone: () {
+          flush(forceAll: true);
+          if (!doneCompleter.isCompleted) doneCompleter.complete();
+        },
+        onError: (_) {
+          flush(forceAll: true);
+          if (!doneCompleter.isCompleted) doneCompleter.complete();
+        },
+      );
     }
 
-    final outSub = proc.stdout.listen(onBytes, onError: (_) {});
-    final errSub = proc.stderr.listen(onBytes, onError: (_) {});
+    final outDone = Completer<void>();
+    final errDone = Completer<void>();
+    final finalFlushes = <void Function()>[];
+    final outSub = listenPipe(proc.stdout, outDone, finalFlushes.add);
+    final errSub = listenPipe(proc.stderr, errDone, finalFlushes.add);
 
     unawaited(
       proc.exitCode.then((rc) async {
-        await Future<void>.delayed(const Duration(milliseconds: 35));
-        flushPendingBytes();
+        // Wait for stdout/stderr pipes to drain naturally (fast 0ms when already closed,
+        // bounded by 500ms safety cap if an orphaned grandchild holds a pipe open).
+        await Future.wait([outDone.future, errDone.future]).timeout(
+          const Duration(milliseconds: 500),
+          onTimeout: () => const <void>[],
+        );
+        for (final fn in finalFlushes) {
+          fn();
+        }
         mp.exitCodeValue = rc;
         mp.endedAt = DateTime.now();
         if (!mp.exitCompleter.isCompleted) {
@@ -514,9 +568,9 @@ void registerProcessTools(
         timedOut = true;
         rc = -1;
         await procMgr.killManaged(mp);
+        await Future<void>.delayed(const Duration(milliseconds: 25));
       }
 
-      await Future<void>.delayed(const Duration(milliseconds: 40));
       final rawOutput = mp.lines.join('\n');
       final (output, _) = truncateHeadTail(rawOutput, config.maxCmdChars);
       final status = timedOut

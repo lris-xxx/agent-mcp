@@ -1541,6 +1541,106 @@ class _WarmStdioSessionPool {
   }
 }
 
+/// Persistent warm Streamable HTTP session kept alive across consecutive Sub-MCP
+/// tool calls (`call_sub_mcp` / `inspect_sub_mcp`), eliminating repeated TCP/TLS
+/// handshakes and redundant `initialize` + `notifications/initialized` round-trips
+/// (reducing per-call latency from 3 RTTs to 1 RTT).
+class _PooledHttpSession {
+  final String serverName;
+  final String fingerprint;
+  final http.Client client;
+  final void Function() _onClosed;
+
+  String? sessionId;
+  String? negotiatedProtocolVersion;
+  Map<String, dynamic>? initResult;
+  int nextId = 1;
+  bool _closed = false;
+  Timer? _idleTimer;
+
+  _PooledHttpSession({
+    required this.serverName,
+    required this.fingerprint,
+    required this.client,
+    required void Function() onClosed,
+  }) : _onClosed = onClosed;
+
+  bool get isAlive => !_closed;
+  bool get isInitialized => !_closed && initResult != null;
+
+  void touchIdleTimer(Duration ttl) {
+    _idleTimer?.cancel();
+    if (_closed) return;
+    _idleTimer = Timer(ttl, close);
+  }
+
+  void close() {
+    if (_closed) return;
+    _closed = true;
+    _idleTimer?.cancel();
+    _idleTimer = null;
+    try {
+      client.close();
+    } catch (_) {}
+    _onClosed();
+  }
+}
+
+class _WarmHttpSessionPool {
+  final Duration idleTtl;
+  final Map<String, _PooledHttpSession> _sessions = {};
+
+  _WarmHttpSessionPool({this.idleTtl = const Duration(minutes: 5)});
+
+  int get activeCount => _sessions.values.where((s) => s.isAlive).length;
+
+  bool isServerWarm(String name) => _sessions[name]?.isAlive ?? false;
+
+  _PooledHttpSession acquire({
+    required String serverName,
+    required String fingerprint,
+    required http.Client Function() createClient,
+  }) {
+    final existing = _sessions[serverName];
+    if (existing != null) {
+      if (existing.isAlive && existing.fingerprint == fingerprint) {
+        existing.touchIdleTimer(idleTtl);
+        return existing;
+      }
+      existing.close();
+      _sessions.remove(serverName);
+    }
+
+    late final _PooledHttpSession session;
+    session = _PooledHttpSession(
+      serverName: serverName,
+      fingerprint: fingerprint,
+      client: createClient(),
+      onClosed: () {
+        if (identical(_sessions[serverName], session)) {
+          _sessions.remove(serverName);
+        }
+      },
+    );
+    session.touchIdleTimer(idleTtl);
+    _sessions[serverName] = session;
+    return session;
+  }
+
+  void evict(String name) {
+    final s = _sessions.remove(name);
+    s?.close();
+  }
+
+  void closeAll() {
+    final all = _sessions.values.toList();
+    _sessions.clear();
+    for (final s in all) {
+      s.close();
+    }
+  }
+}
+
 typedef _RpcSenderFn = Future<Map<String, dynamic>> Function(
   String method,
   Map<String, dynamic>? params, {
@@ -1565,11 +1665,13 @@ class _McpClientSession {
   final Map<String, dynamic> entry;
   final Duration timeout;
   final _WarmStdioSessionPool? stdioPool;
+  final _WarmHttpSessionPool? httpPool;
   final SubMcpOAuthClientManager oauthManager;
 
   _McpClientSession(
     this.entry, {
     this.stdioPool,
+    this.httpPool,
     SubMcpOAuthClientManager? oauth,
   })  : timeout = Duration(seconds: (entry['timeout'] as int?) ?? 30),
         oauthManager = oauth ?? SubMcpManager.instance.oauthManager;
@@ -1980,135 +2082,232 @@ class _McpClientSession {
       ...customHeaders,
       ...auth.headers,
     };
-    final client = _buildPkgHttpClient(entry);
-    String? sessionId;
-    String? negotiatedProtocolVersion;
-    var nextId = 1;
+    final serverName = (entry['name'] ?? '').toString();
+    final canPool = httpPool != null && serverName.isNotEmpty;
+    final fp = canPool
+        ? jsonEncode({
+            'uri': uri.toString(),
+            'headers': baseHeaders,
+            'proxy_url': entry['proxy_url'],
+            'insecure_tls': entry['insecure_tls'] == true,
+          })
+        : '';
 
-    Future<Map<String, dynamic>> send(
-      String method,
-      Map<String, dynamic>? params, {
-      bool isNotification = false,
-    }) async {
-      final headers = <String, String>{
-        ...baseHeaders,
-        if (sessionId != null) 'Mcp-Session-Id': sessionId!,
-        if (negotiatedProtocolVersion != null &&
-            method != 'initialize' &&
-            method != 'server/discover')
-          'MCP-Protocol-Version': negotiatedProtocolVersion!,
-      };
-      final bodyObj = <String, dynamic>{
-        'jsonrpc': '2.0',
-        if (!isNotification) 'id': nextId++,
-        'method': method,
-        if (params != null) 'params': params,
-      };
-      var resp = await client
-          .post(uri, headers: headers, body: jsonEncode(bodyObj))
-          .timeout(effTimeout);
+    Future<T> executeOnSession(_PooledHttpSession session, bool isPooled) async {
+      Future<Map<String, dynamic>> send(
+        String method,
+        Map<String, dynamic>? params, {
+        bool isNotification = false,
+      }) async {
+        // Fast path: skip redundant handshake round-trips on an already-initialized warm session
+        if (isPooled && session.isInitialized) {
+          if (method == 'initialize') {
+            return session.initResult!;
+          }
+          if (method == 'notifications/initialized' && isNotification) {
+            return const <String, dynamic>{};
+          }
+        }
 
-      // Streamable HTTP session-expired recovery: if server invalidated sessionId (404), re-handshake cleanly!
-      if (resp.statusCode == 404 && sessionId != null && method != 'initialize') {
-        sessionId = null;
-        final reInitResp = await client
-            .post(
-              uri,
-              headers: baseHeaders,
-              body: jsonEncode({
-                'jsonrpc': '2.0',
-                'id': nextId++,
-                'method': 'initialize',
-                'params': _mcpInitParams(),
-              }),
-            )
+        final headers = <String, String>{
+          ...baseHeaders,
+          if (session.sessionId != null) 'Mcp-Session-Id': session.sessionId!,
+          if (session.negotiatedProtocolVersion != null &&
+              method != 'initialize' &&
+              method != 'server/discover')
+            'MCP-Protocol-Version': session.negotiatedProtocolVersion!,
+        };
+        final bodyObj = <String, dynamic>{
+          'jsonrpc': '2.0',
+          if (!isNotification) 'id': session.nextId++,
+          'method': method,
+          if (params != null) 'params': params,
+        };
+        var resp = await session.client
+            .post(uri, headers: headers, body: jsonEncode(bodyObj))
             .timeout(effTimeout);
-        final newSid = reInitResp.headers['mcp-session-id'] ??
-            reInitResp.headers['Mcp-Session-Id'];
-        if (newSid != null && newSid.isNotEmpty) {
-          sessionId = newSid;
-          await client
+
+        // Streamable HTTP session-expired recovery: if server invalidated sessionId (404), re-handshake cleanly!
+        if (resp.statusCode == 404 &&
+            session.sessionId != null &&
+            method != 'initialize') {
+          session.sessionId = null;
+          session.initResult = null;
+          final reInitResp = await session.client
               .post(
                 uri,
-                headers: {...baseHeaders, 'Mcp-Session-Id': sessionId!},
+                headers: baseHeaders,
                 body: jsonEncode({
                   'jsonrpc': '2.0',
-                  'method': 'notifications/initialized',
+                  'id': session.nextId++,
+                  'method': 'initialize',
+                  'params': _mcpInitParams(),
                 }),
               )
               .timeout(effTimeout);
-          resp = await client
-              .post(
-                uri,
-                headers: {...baseHeaders, 'Mcp-Session-Id': sessionId!},
-                body: jsonEncode(bodyObj),
-              )
-              .timeout(effTimeout);
-        }
-      }
-
-      final sid =
-          resp.headers['mcp-session-id'] ?? resp.headers['Mcp-Session-Id'];
-      if (sid != null && sid.isNotEmpty) sessionId = sid;
-
-      if (isNotification && resp.statusCode < 400) {
-        return const <String, dynamic>{};
-      }
-      if (resp.statusCode >= 400) {
-        throw _HttpStatusSignalException(
-          resp.statusCode,
-          resp.body,
-          wwwAuthenticate: resp.headers['www-authenticate'],
-        );
-      }
-      if (resp.statusCode == 202 || resp.body.trim().isEmpty) {
-        return const <String, dynamic>{};
-      }
-
-      final ctype = (resp.headers['content-type'] ?? '').toLowerCase();
-      Map<String, dynamic>? rpcMsg;
-      if (ctype.contains('text/event-stream')) {
-        for (final line in utf8.decode(resp.bodyBytes).split(RegExp(r'\r?\n'))) {
-          if (line.startsWith('data:')) {
-            final dataStr = line.substring(5).trim();
-            if (dataStr.isEmpty) continue;
-            final decoded = jsonDecode(dataStr);
-            if (decoded is Map && decoded.containsKey('jsonrpc')) {
-              rpcMsg = Map<String, dynamic>.from(decoded);
-              if (rpcMsg['id'] != null) break;
-            }
+          final newSid = reInitResp.headers['mcp-session-id'] ??
+              reInitResp.headers['Mcp-Session-Id'];
+          if (newSid != null && newSid.isNotEmpty) {
+            session.sessionId = newSid;
+            try {
+              final reDecoded = jsonDecode(utf8.decode(reInitResp.bodyBytes));
+              if (reDecoded is Map && reDecoded['result'] is Map) {
+                final reRes =
+                    Map<String, dynamic>.from(reDecoded['result'] as Map);
+                session.initResult = reRes;
+                if (reRes['protocolVersion'] != null) {
+                  session.negotiatedProtocolVersion =
+                      reRes['protocolVersion'].toString();
+                }
+              }
+            } catch (_) {}
+            await session.client
+                .post(
+                  uri,
+                  headers: {
+                    ...baseHeaders,
+                    'Mcp-Session-Id': session.sessionId!,
+                  },
+                  body: jsonEncode({
+                    'jsonrpc': '2.0',
+                    'method': 'notifications/initialized',
+                  }),
+                )
+                .timeout(effTimeout);
+            resp = await session.client
+                .post(
+                  uri,
+                  headers: {
+                    ...baseHeaders,
+                    'Mcp-Session-Id': session.sessionId!,
+                    if (session.negotiatedProtocolVersion != null)
+                      'MCP-Protocol-Version':
+                          session.negotiatedProtocolVersion!,
+                  },
+                  body: jsonEncode(bodyObj),
+                )
+                .timeout(effTimeout);
           }
         }
-      } else {
-        final decoded = jsonDecode(utf8.decode(resp.bodyBytes));
-        if (decoded is Map) rpcMsg = Map<String, dynamic>.from(decoded);
+
+        final sid =
+            resp.headers['mcp-session-id'] ?? resp.headers['Mcp-Session-Id'];
+        if (sid != null && sid.isNotEmpty) session.sessionId = sid;
+
+        if (isNotification && resp.statusCode < 400) {
+          return const <String, dynamic>{};
+        }
+        if (resp.statusCode >= 400) {
+          throw _HttpStatusSignalException(
+            resp.statusCode,
+            resp.body,
+            wwwAuthenticate: resp.headers['www-authenticate'],
+          );
+        }
+        if (resp.statusCode == 202 || resp.body.trim().isEmpty) {
+          return const <String, dynamic>{};
+        }
+
+        final ctype = (resp.headers['content-type'] ?? '').toLowerCase();
+        Map<String, dynamic>? rpcMsg;
+        if (ctype.contains('text/event-stream')) {
+          for (final line
+              in utf8.decode(resp.bodyBytes).split(RegExp(r'\r?\n'))) {
+            if (line.startsWith('data:')) {
+              final dataStr = line.substring(5).trim();
+              if (dataStr.isEmpty) continue;
+              final decoded = jsonDecode(dataStr);
+              if (decoded is Map && decoded.containsKey('jsonrpc')) {
+                rpcMsg = Map<String, dynamic>.from(decoded);
+                if (rpcMsg['id'] != null) break;
+              }
+            }
+          }
+        } else {
+          final decoded = jsonDecode(utf8.decode(resp.bodyBytes));
+          if (decoded is Map) rpcMsg = Map<String, dynamic>.from(decoded);
+        }
+
+        if (rpcMsg == null) {
+          throw const FormatException('Invalid JSON-RPC response from Sub-MCP.');
+        }
+        if (rpcMsg['error'] != null) {
+          throw StateError('RPC Error: ${jsonEncode(rpcMsg['error'])}');
+        }
+        final resMap =
+            Map<String, dynamic>.from((rpcMsg['result'] as Map?) ?? const {});
+        if (method == 'initialize') {
+          session.initResult = resMap;
+          if (resMap['protocolVersion'] != null) {
+            session.negotiatedProtocolVersion =
+                resMap['protocolVersion'].toString();
+          }
+        } else if (method == 'server/discover') {
+          session.initResult = resMap;
+          final sv = (resMap['supportedVersions'] as List?)
+                  ?.map((e) => e.toString())
+                  .toList() ??
+              const <String>[];
+          session.negotiatedProtocolVersion =
+              sv.contains('2026-07-28') ? '2026-07-28' : '2025-11-25';
+        }
+        return resMap;
       }
 
-      if (rpcMsg == null) {
-        throw const FormatException('Invalid JSON-RPC response from Sub-MCP.');
-      }
-      if (rpcMsg['error'] != null) {
-        throw StateError('RPC Error: ${jsonEncode(rpcMsg['error'])}');
-      }
-      final resMap =
-          Map<String, dynamic>.from((rpcMsg['result'] as Map?) ?? const {});
-      if (method == 'initialize' && resMap['protocolVersion'] != null) {
-        negotiatedProtocolVersion = resMap['protocolVersion'].toString();
-      } else if (method == 'server/discover') {
-        final sv = (resMap['supportedVersions'] as List?)
-                ?.map((e) => e.toString())
-                .toList() ??
-            const <String>[];
-        negotiatedProtocolVersion =
-            sv.contains('2026-07-28') ? '2026-07-28' : '2025-11-25';
-      }
-      return resMap;
+      return action(send);
     }
 
+    if (!canPool) {
+      final ephemeral = _PooledHttpSession(
+        serverName: serverName,
+        fingerprint: '',
+        client: _buildPkgHttpClient(entry),
+        onClosed: () {},
+      );
+      try {
+        return await executeOnSession(ephemeral, false);
+      } finally {
+        ephemeral.close();
+      }
+    }
+
+    var pooled = httpPool!.acquire(
+      serverName: serverName,
+      fingerprint: fp,
+      createClient: () => _buildPkgHttpClient(entry),
+    );
+    final wasWarm = pooled.isInitialized;
     try {
-      return await action(send);
-    } finally {
-      client.close();
+      final out = await executeOnSession(pooled, true);
+      pooled.touchIdleTimer(httpPool!.idleTtl);
+      return out;
+    } on _HttpStatusSignalException catch (e) {
+      if (e.statusCode == 401 || e.statusCode == 403 || e.statusCode == 404) {
+        httpPool!.evict(serverName);
+      }
+      rethrow;
+    } on Object catch (e) {
+      // If a stale pooled keep-alive connection was closed by upstream, reconnect once cleanly
+      if (wasWarm &&
+          (e is SocketException ||
+              e is HttpException ||
+              e is http.ClientException)) {
+        httpPool!.evict(serverName);
+        pooled = httpPool!.acquire(
+          serverName: serverName,
+          fingerprint: fp,
+          createClient: () => _buildPkgHttpClient(entry),
+        );
+        final out = await executeOnSession(pooled, true);
+        pooled.touchIdleTimer(httpPool!.idleTtl);
+        return out;
+      }
+      if (e is SocketException ||
+          e is HttpException ||
+          e is http.ClientException) {
+        httpPool!.evict(serverName);
+      }
+      rethrow;
     }
   }
 
@@ -2406,22 +2605,27 @@ class SubMcpManager {
   final SubMcpOAuthClientManager oauthManager;
   final Map<String, Map<String, dynamic>> _cache = {};
   final _WarmStdioSessionPool _stdioPool;
+  final _WarmHttpSessionPool _httpPool;
 
   SubMcpManager([
     this._customConfigFile,
     Duration stdioIdleTtl = const Duration(minutes: 5),
     File? customOAuthStoreFile,
   ])  : _stdioPool = _WarmStdioSessionPool(idleTtl: stdioIdleTtl),
+        _httpPool = _WarmHttpSessionPool(idleTtl: stdioIdleTtl),
         oauthManager = SubMcpOAuthClientManager(customOAuthStoreFile);
 
   File get configFile =>
       _customConfigFile ?? StoragePaths.instance.subMcpConfigFile;
 
-  int get warmSessionCount => _stdioPool.activeCount;
+  int get warmSessionCount => _stdioPool.activeCount + _httpPool.activeCount;
 
   int? warmSessionPid(String serverName) => _stdioPool.serverPid(serverName);
 
-  Future<void> closeAllSessions() => _stdioPool.closeAll();
+  Future<void> closeAllSessions() async {
+    _httpPool.closeAll();
+    await _stdioPool.closeAll();
+  }
 
   List<Map<String, dynamic>> loadEntries() {
     StoragePaths.instance.ensureLayout();
@@ -2478,7 +2682,7 @@ class SubMcpManager {
       return <String, dynamic>{
         ...e,
         'status': c['status'] ?? 'idle',
-        'warm': _stdioPool.isServerWarm(name),
+        'warm': _stdioPool.isServerWarm(name) || _httpPool.isServerWarm(name),
         if (_stdioPool.serverPid(name) != null)
           'warm_pid': _stdioPool.serverPid(name),
         'oauth_status': oauthManager.publicStatus(e),
@@ -2568,6 +2772,7 @@ class SubMcpManager {
     final rawJson = await _McpClientSession(
       entry,
       stdioPool: _stdioPool,
+      httpPool: _httpPool,
       oauth: oauthManager,
     ).readResource(origUri);
     final decoded = jsonDecode(rawJson);
@@ -2620,6 +2825,7 @@ class SubMcpManager {
     final rawJson = await _McpClientSession(
       entry,
       stdioPool: _stdioPool,
+      httpPool: _httpPool,
       oauth: oauthManager,
     ).getPrompt(origName, arguments);
     final decoded = jsonDecode(rawJson);
@@ -2731,6 +2937,7 @@ class SubMcpManager {
     saveEntries(next);
     if (oldName != null && oldName != entry['name']) {
       _cache.remove(oldName);
+      _httpPool.evict(oldName);
       unawaited(_stdioPool.evict(oldName));
       final oldTok = oauthManager.getRecord(oldName);
       if (oldTok != null) {
@@ -2740,6 +2947,7 @@ class SubMcpManager {
     }
     final newName = entry['name'] as String;
     _cache.remove(newName);
+    _httpPool.evict(newName);
     unawaited(_stdioPool.evict(newName));
     if (entry['enabled'] != false && entry['expose_mode'] == 'direct') {
       unawaited(discoverTools(newName, refresh: true));
@@ -2759,6 +2967,7 @@ class SubMcpManager {
       if (!byName.containsKey(n)) order.add(n);
       byName[n] = item;
       _cache.remove(n);
+      _httpPool.evict(n);
       unawaited(_stdioPool.evict(n));
     }
     saveEntries([for (final n in order) byName[n]!]);
@@ -2772,6 +2981,7 @@ class SubMcpManager {
         e['enabled'] = enabled;
         saveEntries(entries);
         if (!enabled) {
+          _httpPool.evict(name);
           unawaited(_stdioPool.evict(name));
         } else if (e['expose_mode'] == 'direct') {
           unawaited(discoverTools(name, refresh: true));
@@ -2789,6 +2999,7 @@ class SubMcpManager {
     saveEntries(next);
     _cache.remove(name);
     oauthManager.deleteRecord(name);
+    _httpPool.evict(name);
     unawaited(_stdioPool.evict(name));
     return true;
   }
@@ -2812,6 +3023,7 @@ class SubMcpManager {
 
   bool revokeOAuth(String serverName) {
     _cache.remove(serverName);
+    _httpPool.evict(serverName);
     return oauthManager.deleteRecord(serverName);
   }
 
@@ -2909,12 +3121,17 @@ class SubMcpManager {
       };
     }
 
+    if (refresh) {
+      _httpPool.evict(name);
+    }
     final sw = Stopwatch()..start();
     try {
       final usePool = entry['enabled'] != false ? _stdioPool : null;
+      final useHttpPool = entry['enabled'] != false ? _httpPool : null;
       final bundle = await _McpClientSession(
         entry,
         stdioPool: usePool,
+        httpPool: useHttpPool,
         oauth: oauthManager,
       ).initializeAndDiscoverAll();
       sw.stop();
@@ -2984,6 +3201,7 @@ class SubMcpManager {
       final res = await _McpClientSession(
         entry,
         stdioPool: _stdioPool,
+        httpPool: _httpPool,
         oauth: oauthManager,
       ).callTool(
         toolName,
@@ -3018,6 +3236,7 @@ class SubMcpManager {
       return await _McpClientSession(
         entry,
         stdioPool: _stdioPool,
+        httpPool: _httpPool,
         oauth: oauthManager,
       ).readResource(uri);
     } catch (e) {
@@ -3039,6 +3258,7 @@ class SubMcpManager {
       return await _McpClientSession(
         entry,
         stdioPool: _stdioPool,
+        httpPool: _httpPool,
         oauth: oauthManager,
       ).getPrompt(promptName, arguments ?? const <String, dynamic>{});
     } catch (e) {

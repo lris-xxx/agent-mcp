@@ -1,0 +1,68 @@
+name: Build Windows x64 (Custom)
+
+on:
+  push:
+    branches:
+      - 'opt/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-windows:
+    name: Test & Build Windows x64 Portable
+    runs-on: windows-latest
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Setup Flutter SDK
+        uses: subosito/flutter-action@v2
+        with:
+          channel: 'stable'
+          cache: true
+
+      - name: Fetch Workspace Dependencies & Run Tests
+        shell: pwsh
+        run: |
+          Push-Location apps/agent_mcp_app
+          flutter pub get
+          Pop-Location
+          dart analyze packages/agent_mcp_core
+          Push-Location packages/agent_mcp_core
+          dart test
+          Pop-Location
+          Push-Location apps/agent_mcp_app
+          flutter test --no-pub
+          Pop-Location
+
+      - name: Compile Web Dashboard, Windows Desktop & Standalone CLI
+        shell: pwsh
+        run: |
+          Push-Location apps/agent_mcp_app
+          flutter build web --release --base-href /dashboard/ --no-pub
+          flutter build windows --release --no-pub
+          Pop-Location
+          New-Item -ItemType Directory -Force -Path bin | Out-Null
+          dart compile exe packages/agent_mcp_core/bin/agent_mcp.dart -o bin/agent-mcp.exe
+
+      - name: Package Portable Windows x64 ZIP
+        shell: pwsh
+        run: |
+          $stage = 'release\_portable_stage'
+          New-Item -ItemType Directory -Force -Path "$stage\web_dashboard" | Out-Null
+          Copy-Item -Recurse -Force apps\agent_mcp_app\build\windows\x64\runner\Release\* $stage\
+          Copy-Item -Force bin\agent-mcp.exe "$stage\agent-mcp.exe"
+          Copy-Item -Force apps\agent_mcp_app\assets\app_icon.ico "$stage\app_icon.ico"
+          Copy-Item -Recurse -Force apps\agent_mcp_app\build\web\* "$stage\web_dashboard\"
+          Compress-Archive -Path "$stage\*" -DestinationPath 'release\AgentMCP-custom-windows-x64-portable.zip' -Force
+          Remove-Item -Recurse -Force $stage
+
+      - name: Upload Windows Portable Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-x64-portable
+          path: release/AgentMCP-custom-windows-x64-portable.zip
+          retention-days: 14
+          if-no-files-found: error

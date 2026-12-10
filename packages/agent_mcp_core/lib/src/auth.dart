@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:isolate';
 import 'dart:math';
 import 'dart:typed_data';
 
@@ -77,6 +78,82 @@ bool verifyPassword(String password, String stored) {
   final actualFull = hashPassword(password, salt);
   final actualHex = actualFull.substring(salt.length + 1);
   return constantTimeEquals(actualHex, expected);
+}
+
+/// Runs 100,000-round PBKDF2 verification on a background worker Isolate so
+/// login requests never stall the main HTTP server or Flutter UI thread.
+Future<bool> verifyPasswordAsync(String password, String stored) {
+  if (!stored.contains(r'$')) return Future<bool>.value(false);
+  return Isolate.run(() => verifyPassword(password, stored));
+}
+
+class RequestBodyTooLargeException implements Exception {
+  final int maxBytes;
+  const RequestBodyTooLargeException(this.maxBytes);
+
+  @override
+  String toString() => 'Request body exceeds limit of $maxBytes bytes';
+}
+
+/// Reads a Shelf [Request] body as UTF-8 string while enforcing [maxBytes].
+Future<String> readRequestStringWithLimit(
+  Request request, {
+  int maxBytes = 1024 * 1024,
+}) async {
+  final contentLen = int.tryParse(request.headers['content-length'] ?? '');
+  if (contentLen != null && contentLen > maxBytes) {
+    throw RequestBodyTooLargeException(maxBytes);
+  }
+  final builder = BytesBuilder(copy: false);
+  await for (final chunk in request.read()) {
+    if (builder.length + chunk.length > maxBytes) {
+      throw RequestBodyTooLargeException(maxBytes);
+    }
+    builder.add(chunk);
+  }
+  return utf8.decode(builder.takeBytes(), allowMalformed: true);
+}
+
+/// Extracts the caller's IP address safely without trusting spoofable
+/// client-supplied `X-Forwarded-For` headers on direct connections.
+/// When the direct TCP peer is loopback (e.g. local `cloudflared` or reverse
+/// proxy), prefers `CF-Connecting-IP`, then `X-Real-IP`, then the right-most
+/// `X-Forwarded-For` entry.
+String extractClientIp(Request req) {
+  final connInfo =
+      req.context['shelf.io.connection_info'] as HttpConnectionInfo?;
+  final peerIp = connInfo?.remoteAddress.address ?? '';
+  final peerIsLoopback = connInfo?.remoteAddress.isLoopback == true ||
+      peerIp == '127.0.0.1' ||
+      peerIp == '::1';
+  if (peerIsLoopback) {
+    final cfIp = (req.headers['cf-connecting-ip'] ?? '').trim();
+    if (cfIp.isNotEmpty) return cfIp;
+    final realIp = (req.headers['x-real-ip'] ?? '').trim();
+    if (realIp.isNotEmpty) return realIp;
+    final fwd = (req.headers['x-forwarded-for'] ?? '').trim();
+    if (fwd.isNotEmpty) {
+      final parts = fwd
+          .split(',')
+          .map((s) => s.trim())
+          .where((s) => s.isNotEmpty)
+          .toList();
+      if (parts.isNotEmpty) return parts.last;
+    }
+  }
+  return peerIp.isNotEmpty ? peerIp : 'local';
+}
+
+bool isHttpsForwardedRequest(Request req) {
+  final fwdProto = (req.headers['x-forwarded-proto'] ?? '')
+      .split(',')
+      .first
+      .trim()
+      .toLowerCase();
+  if (fwdProto == 'https') return true;
+  final cfVisitor = (req.headers['cf-visitor'] ?? '').toLowerCase();
+  if (cfVisitor.contains('"https"')) return true;
+  return req.requestedUri.scheme.toLowerCase() == 'https';
 }
 
 String _decodeFormComponentSafe(String input) {
@@ -303,6 +380,14 @@ class LocalOAuthProvider {
   final Map<String, _AuthCodeRecord> _codes = {};
   final Map<String, Map<String, dynamic>> _accessTokens = {};
   final Map<String, Map<String, dynamic>> _refreshTokens = {};
+  final Map<String, List<int>> _loginFailTracker = {};
+
+  static const int _maxDynamicClients = 200;
+  static const int _maxPendingReqs = 200;
+  static const int _maxAuthCodes = 200;
+  static const int _maxLoginFails = 5;
+  static const int _loginLockoutSec = 60;
+  static const int _maxFailTrackedIps = 1024;
 
   bool _globalAllowAllRedirects = false;
   List<String> _globalRedirectUris = kDefaultOAuthRedirectUris;
@@ -558,8 +643,12 @@ class LocalOAuthProvider {
     final f = stateFile;
     if (f == null) return;
     try {
-      // Prune expired rotated refresh tokens before saving
+      // Prune expired access tokens and expired/rotated refresh tokens before saving
       final now = _nowSec;
+      _accessTokens.removeWhere((_, v) {
+        final exp = int.tryParse('${v['expires_at'] ?? 0}') ?? 0;
+        return exp > 0 && exp < now;
+      });
       _refreshTokens.removeWhere((_, v) {
         final rot = int.tryParse('${v['rotated_at'] ?? 0}') ?? 0;
         if (rot > 0 && now - rot > 90) return true;
@@ -572,11 +661,67 @@ class LocalOAuthProvider {
         'access_tokens': _accessTokens,
         'refresh_tokens': _refreshTokens,
       };
-      f.writeAsStringSync(
-        '${const JsonEncoder.withIndent('  ').convert(payload)}\n',
-        flush: true,
-      );
+      final encoded =
+          '${const JsonEncoder.withIndent('  ').convert(payload)}\n';
+      final tmp = File('${f.path}.tmp');
+      tmp.writeAsStringSync(encoded, flush: true);
+      try {
+        tmp.renameSync(f.path);
+      } catch (_) {
+        f.writeAsStringSync(encoded, flush: true);
+        if (tmp.existsSync()) {
+          try {
+            tmp.deleteSync();
+          } catch (_) {}
+        }
+      }
     } catch (_) {}
+  }
+
+  void _enforceDynamicClientCap() {
+    final dynKeys = _clients.entries
+        .where((e) => e.value['is_static'] != true)
+        .toList();
+    if (dynKeys.length < _maxDynamicClients) return;
+    dynKeys.sort((a, b) {
+      final ta = int.tryParse('${a.value['client_id_issued_at'] ?? 0}') ?? 0;
+      final tb = int.tryParse('${b.value['client_id_issued_at'] ?? 0}') ?? 0;
+      return ta.compareTo(tb);
+    });
+    final toDrop = dynKeys.length - _maxDynamicClients + 1;
+    for (var i = 0; i < toDrop; i++) {
+      _clients.remove(dynKeys[i].key);
+    }
+  }
+
+  int _loginLockoutRemaining(String ip) {
+    final now = _nowSec;
+    final attempts = (_loginFailTracker[ip] ?? const <int>[])
+        .where((t) => now - t < _loginLockoutSec)
+        .toList();
+    if (attempts.isEmpty) {
+      _loginFailTracker.remove(ip);
+      return 0;
+    }
+    _loginFailTracker[ip] = attempts;
+    if (attempts.length >= _maxLoginFails) {
+      return (_loginLockoutSec - (now - attempts.first))
+          .clamp(1, _loginLockoutSec);
+    }
+    return 0;
+  }
+
+  void _recordLoginFailure(String ip) {
+    final now = _nowSec;
+    if (_loginFailTracker.length >= _maxFailTrackedIps &&
+        !_loginFailTracker.containsKey(ip)) {
+      _loginFailTracker.removeWhere((_, ts) =>
+          ts.every((t) => now - t >= _loginLockoutSec));
+      if (_loginFailTracker.length >= _maxFailTrackedIps) {
+        _loginFailTracker.remove(_loginFailTracker.keys.first);
+      }
+    }
+    _loginFailTracker.putIfAbsent(ip, () => <int>[]).add(now);
   }
 
   bool isOAuthRoute(String path) {
@@ -736,18 +881,23 @@ class LocalOAuthProvider {
   }) async {
     Map<String, dynamic> body;
     try {
-      final raw = await request.readAsString();
+      final raw = await readRequestStringWithLimit(request, maxBytes: 65536);
       final decoded = raw.trim().isEmpty ? const {} : jsonDecode(raw);
       body = decoded is Map ? Map<String, dynamic>.from(decoded) : {};
+    } on RequestBodyTooLargeException {
+      return _jsonResp(413, {'error': 'payload_too_large'});
     } catch (_) {
       return _jsonResp(400, {'error': 'invalid_client_metadata'});
     }
 
     final requestedCid = (body['client_id'] ?? '').toString().trim();
-    final existingStatic =
-        requestedCid.isNotEmpty ? _clients[requestedCid] : null;
-    if (existingStatic != null && existingStatic['is_static'] == true) {
-      return _jsonResp(201, existingStatic);
+    if (requestedCid.isNotEmpty && _clients.containsKey(requestedCid)) {
+      // Never return existing client_secret or allow overwriting an existing client_id!
+      return _jsonResp(409, {
+        'error': 'invalid_client_metadata',
+        'error_description':
+            'Requested client_id is already registered; omit client_id to allocate a new dynamic client.',
+      });
     }
 
     final cid =
@@ -777,6 +927,7 @@ class LocalOAuthProvider {
       }
     }
 
+    _enforceDynamicClientCap();
     final info = <String, dynamic>{
       'client_id': cid,
       if (csec != null) 'client_secret': csec,
@@ -910,6 +1061,11 @@ class LocalOAuthProvider {
       );
     }
 
+    final now = _nowSec;
+    _pending.removeWhere((_, v) => v.expiresAtSec < now);
+    while (_pending.length >= _maxPendingReqs) {
+      _pending.remove(_pending.keys.first);
+    }
     final reqId = randomTokenUrlSafe(24);
     _pending[reqId] = _PendingAuthReq(
       client: client,
@@ -920,7 +1076,7 @@ class LocalOAuthProvider {
       codeChallengeMethod: codeChallengeMethod,
       scopes: scopes,
       profileId: resolvedProfileId,
-      expiresAtSec: _nowSec + 600,
+      expiresAtSec: now + 600,
     );
     McpLogger.instance.info(
       '[OAUTH AUTHORIZE] client_id=$clientId redirect_uri=$redirectUri',
@@ -951,14 +1107,33 @@ class LocalOAuthProvider {
     }
 
     if (request.method == 'POST') {
-      final formBody = await request.readAsString();
+      final ip = extractClientIp(request);
+      final waitSec = _loginLockoutRemaining(ip);
+      if (waitSec > 0) {
+        return _htmlResp(
+          429,
+          '<h3>密码错误次数过多</h3><p>请 $waitSec 秒后再试。</p>',
+        );
+      }
+      final String formBody;
+      try {
+        formBody = await readRequestStringWithLimit(request, maxBytes: 16384);
+      } on RequestBodyTooLargeException {
+        return _htmlResp(413, '<h3>请求体过大</h3>');
+      }
       final form = Uri.splitQueryString(formBody);
       final pwd = form['password'] ?? '';
       if (passwordHash.isEmpty) {
         errorMsg =
             '<p style="color:#dc2626;font-size:13.5px">控制台尚未配置 OAuth 本地密码，请先在「服务配置」页面保存密码后再试。</p>';
-      } else if (verifyPassword(pwd, passwordHash)) {
+      } else if (await verifyPasswordAsync(pwd, passwordHash)) {
+        _loginFailTracker.remove(ip);
         _pending.remove(reqId);
+        final now = _nowSec;
+        _codes.removeWhere((_, v) => v.expiresAtSec < now);
+        while (_codes.length >= _maxAuthCodes) {
+          _codes.remove(_codes.keys.first);
+        }
         final codeStr = randomTokenUrlSafe(32);
         final cid = (entry.client['client_id'] ?? 'local-client').toString();
         _codes[codeStr] = _AuthCodeRecord(
@@ -969,7 +1144,7 @@ class LocalOAuthProvider {
           codeChallengeMethod: entry.codeChallengeMethod,
           scopes: entry.scopes,
           profileId: entry.profileId,
-          expiresAtSec: _nowSec + 300,
+          expiresAtSec: now + 300,
         );
 
         final target = Uri.parse(entry.redirectUri);
@@ -989,16 +1164,19 @@ class LocalOAuthProvider {
         });
         return Response.found(redirectTarget.toString());
       } else {
+        _recordLoginFailure(ip);
         final cid = (entry.client['client_id'] ?? 'unknown').toString();
-        McpLogger.instance
-            .warning('[OAUTH LOGIN FAIL] wrong password for client_id=$cid');
+        McpLogger.instance.warning(
+          '[OAUTH LOGIN FAIL] wrong password for client_id=$cid from $ip',
+        );
         StructuredEventBus.instance.emit({
           'kind': 'err',
           'badge': '鉴权失败',
           'level': 'WARNING',
           'summary': 'OAuth 授权密码输入错误 ($cid)',
         });
-        errorMsg = '<p style="color:#dc2626;font-size:13.5px">密码错误，请确认输入的是控制台设置的「OAuth 本地授权密码」。</p>';
+        errorMsg =
+            '<p style="color:#dc2626;font-size:13.5px">密码错误，请确认输入的是控制台设置的「OAuth 本地授权密码」。</p>';
       }
     }
 
@@ -1052,7 +1230,12 @@ $errorMsg
     String? targetProfileId,
   }) async {
     final ctype = (request.headers['content-type'] ?? '').toLowerCase();
-    final rawBody = await request.readAsString();
+    final String rawBody;
+    try {
+      rawBody = await readRequestStringWithLimit(request, maxBytes: 65536);
+    } on RequestBodyTooLargeException {
+      return _jsonResp(413, {'error': 'payload_too_large'});
+    }
     Map<String, String> params = {};
     if (ctype.contains('application/json')) {
       try {
@@ -1194,9 +1377,26 @@ $errorMsg
         return _jsonResp(400, {'error': 'invalid_grant'});
       }
 
-      final effectiveCid = clientId.isNotEmpty
-          ? clientId
-          : (rt['client_id'] ?? 'local-client').toString();
+      final recordedCid = (rt['client_id'] ?? 'local-client').toString();
+      if (clientId.isNotEmpty &&
+          recordedCid.isNotEmpty &&
+          clientId != recordedCid) {
+        McpLogger.instance.warning(
+          '[OAUTH REFRESH 401] client_id mismatch: $clientId != $recordedCid',
+        );
+        return _jsonResp(401, {'error': 'invalid_client'});
+      }
+      final effectiveCid = clientId.isNotEmpty ? clientId : recordedCid;
+      final clientRec = _clients[effectiveCid];
+      final expectedSec = (clientRec?['client_secret'] ?? '').toString();
+      if (expectedSec.isNotEmpty &&
+          clientSecret.isNotEmpty &&
+          !constantTimeEquals(clientSecret, expectedSec)) {
+        McpLogger.instance.warning(
+          '[OAUTH REFRESH 401] client_secret mismatch for $effectiveCid',
+        );
+        return _jsonResp(401, {'error': 'invalid_client'});
+      }
       final scopes = ((rt['scopes'] as List?) ?? const ['mcp'])
           .map((e) => e.toString())
           .toList();

@@ -67,7 +67,13 @@ class McpServerEngine {
   final UndoStore undoStore = UndoStore();
   final ProcessManager processManager = ProcessManager();
   final Map<String, McpToolSpec> _tools = {};
+  final Map<int, Uint8List> _rasterIconCache = {};
+  Uint8List? _icoCache;
+  bool _icoCacheLoaded = false;
   late final String _prefix;
+
+  static const int _maxJsonRpcBodyBytes = 16 * 1024 * 1024;
+  static const int _maxStreamableSseSessions = 32;
 
   McpServerEngine(this.config) {
     _prefix = sanitizePrefix(config.toolPrefix);
@@ -645,6 +651,7 @@ class McpServerEngine {
       localLaunchTicket: localLaunchTicket,
     );
     final sseSessions = <String, _SseSession>{};
+    final streamableSseControllers = <StreamController<List<int>>>[];
 
     var cachedConfigMtime = -1;
     var cachedTunnelMtime = -1;
@@ -684,7 +691,7 @@ class McpServerEngine {
     // Initialize liveState immediately
     getLiveState();
 
-    return (Request request) async {
+    Future<Response> handleInner(Request request) async {
       // CORS preflight support
       if (request.method == 'OPTIONS') {
         return Response.ok(
@@ -857,17 +864,12 @@ class McpServerEngine {
 
       // 5b. MCP Streamable HTTP Origin & DNS Rebinding Guard (MCP 2025-11-25 Spec)
       if (!tokenAuthenticated) {
-        final savedCfg = loadSavedConfig(config.configFile);
-        final allowedOrigins = ((savedCfg['allowed_origins'] as List?) ?? const [])
-            .map((e) => e.toString().trim().toLowerCase())
-            .where((s) => s.isNotEmpty)
-            .toSet();
         final guardErr = _checkMcpDnsRebindingAndOrigin(
           request: request,
           rawHost: rawHost,
           hostNoPort: hostNoPort,
           routingState: st,
-          allowedOrigins: allowedOrigins,
+          allowedOrigins: st.allowedOrigins,
         );
         if (guardErr != null) {
           McpLogger.instance
@@ -895,6 +897,7 @@ class McpServerEngine {
             await _handleStreamableHttp(
               request,
               effectiveBaseUrl: effectiveBaseUrl,
+              activeStreams: streamableSseControllers,
             ),
           );
         }
@@ -914,6 +917,29 @@ class McpServerEngine {
           ),
         );
       });
+    }
+
+    // Top-level exception guard: prevents unhandled errors from bubbling into
+    // `shelf_io._logTopLevelError -> stderr.writeln`, which crashes detached
+    // Windows GUI builds (`OS Error: Invalid handle, errno = 6`).
+    return (Request request) async {
+      try {
+        return await handleInner(request);
+      } on HijackException {
+        rethrow;
+      } catch (e, st) {
+        McpLogger.instance.error(
+          '[HTTP UNHANDLED] ${request.method} /${request.url.path}',
+          e,
+          st,
+        );
+        return _withCors(
+          Response.internalServerError(
+            body: jsonEncode({'error': 'Internal server error'}),
+            headers: const {'content-type': 'application/json; charset=utf-8'},
+          ),
+        );
+      }
     };
   }
 
@@ -945,6 +971,8 @@ class McpServerEngine {
   }
 
   Uint8List _resolveRasterIconBytes(int preferredSize) {
+    final cached = _rasterIconCache[preferredSize];
+    if (cached != null) return cached;
     final exeDir = File(Platform.resolvedExecutable).parent.path;
     final relCandidates = switch (preferredSize) {
       >= 512 => const [
@@ -988,17 +1016,23 @@ class McpServerEngine {
         final f = File('$base/$rel');
         if (f.existsSync()) {
           try {
-            return f.readAsBytesSync();
+            final bytes = f.readAsBytesSync();
+            _rasterIconCache[preferredSize] = bytes;
+            return bytes;
           } catch (_) {}
         }
       }
     }
-    if (preferredSize >= 128) return appIconPng128Bytes;
-    if (preferredSize <= 48) return appIconPng48Bytes;
-    return appIconPng64Bytes;
+    final fallback = preferredSize >= 128
+        ? appIconPng128Bytes
+        : (preferredSize <= 48 ? appIconPng48Bytes : appIconPng64Bytes);
+    _rasterIconCache[preferredSize] = fallback;
+    return fallback;
   }
 
   Uint8List? _resolveIcoFileBytes() {
+    if (_icoCacheLoaded) return _icoCache;
+    _icoCacheLoaded = true;
     final exeDir = File(Platform.resolvedExecutable).parent.path;
     final rootPath = StoragePaths.instance.rootDir.path;
     final cwd = Directory.current.path;
@@ -1015,7 +1049,8 @@ class McpServerEngine {
       final f = File(pth);
       if (f.existsSync()) {
         try {
-          return f.readAsBytesSync();
+          _icoCache = f.readAsBytesSync();
+          return _icoCache;
         } catch (_) {}
       }
     }
@@ -1191,6 +1226,7 @@ class McpServerEngine {
   Future<Response> _handleStreamableHttp(
     Request request, {
     String? effectiveBaseUrl,
+    List<StreamController<List<int>>>? activeStreams,
   }) async {
     final reqProtoHdr = request.headers['mcp-protocol-version']?.trim();
     final effProto = negotiateMcpProtocolVersion(reqProtoHdr);
@@ -1201,22 +1237,33 @@ class McpServerEngine {
 
     if (request.method == 'GET') {
       final sid = _resolveStreamableSessionId(request);
+      if (activeStreams != null) {
+        while (activeStreams.length >= _maxStreamableSseSessions) {
+          final oldest = activeStreams.removeAt(0);
+          if (!oldest.isClosed) {
+            unawaited(oldest.close());
+          }
+        }
+      }
       final ctrl = StreamController<List<int>>();
+      activeStreams?.add(ctrl);
       Timer? keepAlive;
-      ctrl.onCancel = () {
+      void cleanup() {
         keepAlive?.cancel();
-        if (!ctrl.isClosed) ctrl.close();
-      };
+        activeStreams?.remove(ctrl);
+        if (!ctrl.isClosed) unawaited(ctrl.close());
+      }
+
+      ctrl.onCancel = cleanup;
       keepAlive = Timer.periodic(const Duration(seconds: 20), (_) {
         if (ctrl.isClosed) {
-          keepAlive?.cancel();
+          cleanup();
           return;
         }
         try {
           ctrl.add(utf8.encode(': ping\n\n'));
         } catch (_) {
-          keepAlive?.cancel();
-          if (!ctrl.isClosed) unawaited(ctrl.close());
+          cleanup();
         }
       });
       ctrl.add(utf8.encode(': streamable-http-ready\n\n'));
@@ -1237,7 +1284,26 @@ class McpServerEngine {
     }
 
     final sid = _resolveStreamableSessionId(request);
-    final rawBody = await request.readAsString();
+    final String rawBody;
+    try {
+      rawBody = await readRequestStringWithLimit(
+        request,
+        maxBytes: _maxJsonRpcBodyBytes,
+      );
+    } on RequestBodyTooLargeException {
+      return Response(
+        413,
+        body: jsonEncode({
+          'jsonrpc': '2.0',
+          'id': null,
+          'error': {
+            'code': -32000,
+            'message': 'Request body exceeds 16 MB limit',
+          },
+        }),
+        headers: const {'content-type': 'application/json; charset=utf-8'},
+      );
+    }
     dynamic decoded;
     try {
       decoded = rawBody.length > 16384
@@ -1379,7 +1445,15 @@ class McpServerEngine {
       );
     }
 
-    final rawBody = await request.readAsString();
+    final String rawBody;
+    try {
+      rawBody = await readRequestStringWithLimit(
+        request,
+        maxBytes: _maxJsonRpcBodyBytes,
+      );
+    } on RequestBodyTooLargeException {
+      return Response(413, body: 'Request body exceeds 16 MB limit');
+    }
     dynamic decoded;
     try {
       decoded = rawBody.length > 16384
@@ -1506,6 +1580,7 @@ class _LiveRoutingState {
   final bool globalAllowExposures;
   final bool globalAllowClipboardScreen;
   final List<String> globalRoots;
+  final Set<String> allowedOrigins;
 
   const _LiveRoutingState({
     required this.enabledProfiles,
@@ -1524,6 +1599,7 @@ class _LiveRoutingState {
     required this.globalAllowExposures,
     required this.globalAllowClipboardScreen,
     required this.globalRoots,
+    required this.allowedOrigins,
   });
 
   factory _LiveRoutingState.build({
@@ -1649,6 +1725,11 @@ class _LiveRoutingState {
       };
     }
 
+    final gAllowedOrigins = ((saved['allowed_origins'] as List?) ?? const [])
+        .map((e) => e.toString().trim().toLowerCase())
+        .where((s) => s.isNotEmpty)
+        .toSet();
+
     return _LiveRoutingState(
       enabledProfiles: enabled,
       profileIdMap: pidMap,
@@ -1666,6 +1747,7 @@ class _LiveRoutingState {
       globalAllowExposures: gAllowExp,
       globalAllowClipboardScreen: gAllowClip,
       globalRoots: gRoots,
+      allowedOrigins: gAllowedOrigins,
     );
   }
 

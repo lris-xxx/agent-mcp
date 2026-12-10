@@ -2550,4 +2550,234 @@ void main() {
     final localToolIcons = buildMcpServerIcons(baseUrl: 'http://127.0.0.1:8778', compact: true);
     expect(localToolIcons, isEmpty);
   });
+
+  test('OAuth hardening: /register blocks static secret leak & overwrite, /local-login rate-limits & verifies async', () async {
+    const pwd = 'gemini-hardened-pass';
+    final pwdHash = hashPassword(pwd);
+    expect(await verifyPasswordAsync(pwd, pwdHash), isTrue);
+    expect(await verifyPasswordAsync('bad-pass', pwdHash), isFalse);
+
+    final cfg = ServerConfig(
+      serverName: 'sec-test',
+      transport: 'http',
+      host: '127.0.0.1',
+      port: 0,
+      authMode: 'oauth-local',
+      oauthClientId: 'static-client-id',
+      oauthClientSecret: 'super-secret-value',
+      oauthLocalPasswordHash: pwdHash,
+      roots: [sandboxDir.path],
+      allowAllRoots: false,
+      configFile: StoragePaths.instance.defaultConfigFile,
+    );
+    saveUpdatedConfigMap(cfg.configFile, {
+      'server_name': cfg.serverName,
+      'auth_mode': 'oauth-local',
+      'oauth_client_id': cfg.oauthClientId,
+      'oauth_client_secret': cfg.oauthClientSecret,
+      'oauth_local_password_hash': pwdHash,
+    });
+
+    final engine = McpServerEngine(cfg);
+    final srv = await engine.serveHttp();
+    final authority = '127.0.0.1:${srv.port}';
+    try {
+      // 1. Attempting /register with an existing static client_id MUST return 409 and never leak client_secret
+      final staticProbe = await http.post(
+        Uri.http(authority, '/register'),
+        headers: {'content-type': 'application/json'},
+        body: jsonEncode({
+          'client_id': 'static-client-id',
+          'redirect_uris': ['http://127.0.0.1:9999/cb'],
+        }),
+      );
+      expect(staticProbe.statusCode, equals(409));
+      expect(staticProbe.body, isNot(contains('super-secret-value')));
+
+      // 2. Registering a dynamic client then trying to overwrite it with same client_id MUST return 409
+      final dynReg = await http.post(
+        Uri.http(authority, '/register'),
+        headers: {'content-type': 'application/json'},
+        body: jsonEncode({
+          'client_name': 'Client A',
+          'redirect_uris': ['http://127.0.0.1:9999/cb'],
+        }),
+      );
+      expect(dynReg.statusCode, equals(201));
+      final dynCid = (jsonDecode(dynReg.body) as Map)['client_id'] as String;
+
+      final overwriteReg = await http.post(
+        Uri.http(authority, '/register'),
+        headers: {'content-type': 'application/json'},
+        body: jsonEncode({
+          'client_id': dynCid,
+          'client_name': 'Evil Overwrite',
+          'redirect_uris': ['http://127.0.0.1:9999/cb'],
+        }),
+      );
+      expect(overwriteReg.statusCode, equals(409));
+
+      // 3. /local-login brute-force lockout after 5 wrong passwords -> 429 Too Many Requests
+      final authClient = HttpClient();
+      try {
+        final authReq = await authClient.getUrl(
+          Uri.http(authority, '/authorize', {
+            'client_id': dynCid,
+            'redirect_uri': 'http://127.0.0.1:9999/cb',
+            'response_type': 'code',
+            'state': 'st1',
+          }),
+        );
+        authReq.followRedirects = false;
+        final authResp = await authReq.close();
+        expect(authResp.statusCode, equals(302));
+        final loc = Uri.parse(authResp.headers.value('location')!);
+        final reqId = loc.queryParameters['req']!;
+        await authResp.drain<void>();
+
+        for (var i = 0; i < 5; i++) {
+          final badLogin = await http.post(
+            Uri.http(authority, '/local-login', {'req': reqId}),
+            headers: {'content-type': 'application/x-www-form-urlencoded'},
+            body: 'password=wrong-$i',
+          );
+          expect(badLogin.statusCode, equals(200));
+        }
+
+        final lockedResp = await http.post(
+          Uri.http(authority, '/local-login', {'req': reqId}),
+          headers: {'content-type': 'application/x-www-form-urlencoded'},
+          body: 'password=$pwd',
+        );
+        expect(lockedResp.statusCode, equals(429));
+      } finally {
+        authClient.close(force: true);
+      }
+    } finally {
+      await srv.close(force: true);
+    }
+  });
+
+  test('Warm HTTP Sub-MCP session pool reuses session across consecutive calls (1 RTT)', () async {
+    var initCount = 0;
+    var toolCallCount = 0;
+    final mockServer = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    mockServer.listen((req) async {
+      final raw = await utf8.decoder.bind(req).join();
+      final msg = jsonDecode(raw) as Map<String, dynamic>;
+      final method = msg['method']?.toString() ?? '';
+      final id = msg['id'];
+      req.response.headers.set('mcp-session-id', 'mock-http-sess-1');
+      if (id == null) {
+        req.response.statusCode = 202;
+        await req.response.close();
+        return;
+      }
+      req.response.headers.contentType = ContentType.json;
+      if (method == 'initialize') {
+        initCount++;
+        req.response.write(jsonEncode({
+          'jsonrpc': '2.0',
+          'id': id,
+          'result': {
+            'protocolVersion': '2025-11-25',
+            'capabilities': const <String, dynamic>{},
+            'serverInfo': {'name': 'mock-http', 'version': '1.0.0'},
+          },
+        }));
+      } else if (method == 'tools/call') {
+        toolCallCount++;
+        req.response.write(jsonEncode({
+          'jsonrpc': '2.0',
+          'id': id,
+          'result': {
+            'content': [
+              {'type': 'text', 'text': 'call #$toolCallCount'},
+            ],
+            'isError': false,
+          },
+        }));
+      }
+      await req.response.close();
+    });
+
+    final subMgr = SubMcpManager(
+      File(p.join(tempRoot.path, 'sub_http_pool.json')),
+    );
+    try {
+      subMgr.upsertEntry({
+        'name': 'mock-http-sub',
+        'transport': 'http',
+        'url': 'http://127.0.0.1:${mockServer.port}/mcp',
+      });
+
+      final r1 = await subMgr.callTool('mock-http-sub', 'ping');
+      final r2 = await subMgr.callTool('mock-http-sub', 'ping');
+      final r3 = await subMgr.callTool('mock-http-sub', 'ping');
+      expect(r1, equals('call #1'));
+      expect(r2, equals('call #2'));
+      expect(r3, equals('call #3'));
+      expect(initCount, equals(1));
+      expect(subMgr.warmSessionCount, greaterThanOrEqualTo(1));
+
+      await subMgr.closeAllSessions();
+      final r4 = await subMgr.callTool('mock-http-sub', 'ping');
+      expect(r4, equals('call #4'));
+      expect(initCount, equals(2));
+    } finally {
+      await subMgr.closeAllSessions();
+      await mockServer.close(force: true);
+    }
+  });
+
+  test('Large-file stat_file streams line counts & list_dir hides secret files when show_hidden=true', () async {
+    final bigFile = File(p.join(sandboxDir.path, 'large_log.txt'));
+    const lineCount = 40000;
+    final lineStr = '${'A' * 60}\n'; // ~2.44 MB > 2 MB streaming threshold
+    bigFile.writeAsStringSync(List.filled(lineCount, lineStr).join());
+    File(p.join(sandboxDir.path, '.env')).writeAsStringSync('SECRET=123\n');
+    File(p.join(sandboxDir.path, 'visible.txt')).writeAsStringSync('hello\n');
+
+    final cfg = ServerConfig(
+      serverName: 'fs-opt-test',
+      transport: 'stdio',
+      roots: [sandboxDir.path],
+      allowAllRoots: false,
+      allowSecrets: false,
+      configFile: StoragePaths.instance.defaultConfigFile,
+    );
+    final engine = McpServerEngine(cfg);
+
+    final statRpc = await engine.handleJsonRpcMessage({
+      'jsonrpc': '2.0',
+      'id': 1,
+      'method': 'tools/call',
+      'params': {
+        'name': 'stat_file',
+        'arguments': {'path': bigFile.path},
+      },
+    });
+    final statJson = jsonDecode(
+      (((statRpc!['result'] as Map)['content'] as List).first as Map)['text']
+          as String,
+    ) as Map<String, dynamic>;
+    expect(statJson['is_binary'], isFalse);
+    expect(statJson['total_lines'], equals(lineCount));
+    expect(statJson['newline'], equals('LF'));
+
+    final listRpc = await engine.handleJsonRpcMessage({
+      'jsonrpc': '2.0',
+      'id': 2,
+      'method': 'tools/call',
+      'params': {
+        'name': 'list_dir',
+        'arguments': {'path': sandboxDir.path, 'show_hidden': true},
+      },
+    });
+    final listText =
+        (((listRpc!['result'] as Map)['content'] as List).first as Map)['text']
+            as String;
+    expect(listText, contains('visible.txt'));
+    expect(listText, isNot(contains('.env')));
+  });
 }

@@ -84,14 +84,14 @@ class DashboardHandler {
     return constantTimeEquals(parts[2], expected);
   }
 
-  (bool, String?) _verifyDashboardPassword(String password) {
+  Future<(bool, String?)> _verifyDashboardPasswordAsync(String password) async {
     final saved = loadSavedConfig(config.configFile);
     final pwdHash = (saved['oauth_local_password_hash'] ??
             config.oauthLocalPasswordHash ??
             '')
         .toString();
     if (pwdHash.isNotEmpty) {
-      return (verifyPassword(password, pwdHash), null);
+      return (await verifyPasswordAsync(password, pwdHash), null);
     }
     final apiKey = (saved['api_key'] ?? config.apiKey ?? '').toString();
     if (apiKey.isNotEmpty) {
@@ -103,14 +103,14 @@ class DashboardHandler {
     );
   }
 
-  String _clientIp(Request req) {
-    final fwd = req.headers['x-forwarded-for'];
-    if (fwd != null && fwd.isNotEmpty) {
-      return fwd.split(',').first.trim();
+  String _clientIp(Request req) => extractClientIp(req);
+
+  String _buildSessionCookie(Request req, {bool clear = false}) {
+    final securePart = isHttpsForwardedRequest(req) ? '; Secure' : '';
+    if (clear) {
+      return '$_dashCookieName=; Max-Age=0; Path=/dashboard; HttpOnly; SameSite=Lax$securePart';
     }
-    final connInfo =
-        req.context['shelf.io.connection_info'] as HttpConnectionInfo?;
-    return connInfo?.remoteAddress.address ?? 'local';
+    return '$_dashCookieName=${_signToken()}; Max-Age=$_sessionTtlSec; Path=/dashboard; HttpOnly; SameSite=Lax$securePart';
   }
 
   int _lockoutRemaining(String ip) {
@@ -118,11 +118,26 @@ class DashboardHandler {
     final attempts = (_failTracker[ip] ?? const <int>[])
         .where((t) => now - t < _lockoutSec)
         .toList();
+    if (attempts.isEmpty) {
+      _failTracker.remove(ip);
+      return 0;
+    }
     _failTracker[ip] = attempts;
     if (attempts.length >= _maxFails) {
       return (_lockoutSec - (now - attempts.first)).clamp(1, _lockoutSec);
     }
     return 0;
+  }
+
+  void _recordFailedLogin(String ip) {
+    final now = _nowSec;
+    if (_failTracker.length >= 1024 && !_failTracker.containsKey(ip)) {
+      _failTracker.removeWhere((_, ts) => ts.every((t) => now - t >= _lockoutSec));
+      if (_failTracker.length >= 1024) {
+        _failTracker.remove(_failTracker.keys.first);
+      }
+    }
+    _failTracker.putIfAbsent(ip, () => <int>[]).add(now);
   }
 
   Directory? _locateWebBundleDir() {
@@ -160,8 +175,7 @@ class DashboardHandler {
         localLaunchTicket!.isNotEmpty &&
         ticketParam != null &&
         constantTimeEquals(ticketParam, localLaunchTicket!)) {
-      final cookie =
-          '$_dashCookieName=${_signToken()}; Max-Age=$_sessionTtlSec; Path=/dashboard; HttpOnly; SameSite=Lax';
+      final cookie = _buildSessionCookie(req);
       return Response.found(
         '/dashboard/',
         headers: {'set-cookie': cookie},
@@ -255,27 +269,29 @@ class DashboardHandler {
       }
       Map<String, dynamic> body = {};
       try {
-        final d = jsonDecode(await req.readAsString());
+        final raw = await readRequestStringWithLimit(req, maxBytes: 16384);
+        final d = jsonDecode(raw);
         if (d is Map) body = Map<String, dynamic>.from(d);
+      } on RequestBodyTooLargeException {
+        return _json({'ok': false, 'error': '请求体过大'}, status: 413);
       } catch (_) {
         return _json({'ok': false, 'error': '请求格式错误'}, status: 400);
       }
 
       final pwd = (body['password'] ?? '').toString();
-      final (ok, setupErr) = _verifyDashboardPassword(pwd);
+      final (ok, setupErr) = await _verifyDashboardPasswordAsync(pwd);
       if (setupErr != null) {
         return _json({'ok': false, 'error': setupErr}, status: 403);
       }
       if (!ok) {
-        _failTracker.putIfAbsent(ip, () => <int>[]).add(_nowSec);
+        _recordFailedLogin(ip);
         McpLogger.instance.warning('[AUTH 401] Dashboard login failed from $ip');
         return _json({'ok': false, 'error': '密码不正确，请重试。'}, status: 401);
       }
 
       _failTracker.remove(ip);
       McpLogger.instance.info('[OAUTH OK] Dashboard login succeeded from $ip');
-      final cookie =
-          '$_dashCookieName=${_signToken()}; Max-Age=$_sessionTtlSec; Path=/dashboard; HttpOnly; SameSite=Lax';
+      final cookie = _buildSessionCookie(req);
       return Response.ok(
         jsonEncode({'ok': true}),
         headers: {
@@ -288,10 +304,9 @@ class DashboardHandler {
     if (apiPath == '/logout' && req.method == 'POST') {
       return Response.ok(
         jsonEncode({'ok': true}),
-        headers: const {
+        headers: {
           'content-type': 'application/json; charset=utf-8',
-          'set-cookie':
-              '$_dashCookieName=; Max-Age=0; Path=/dashboard; HttpOnly; SameSite=Lax',
+          'set-cookie': _buildSessionCookie(req, clear: true),
         },
       );
     }

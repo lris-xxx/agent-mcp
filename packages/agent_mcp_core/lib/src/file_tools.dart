@@ -284,6 +284,7 @@ String _listDirInWorker({
   required bool showHidden,
   required int maxEntries,
   required List<String> giPatterns,
+  required _FsAccessSnapshot access,
 }) {
   final budget = _FsWalkBudget();
   final lines = <String>['$rootPath/'];
@@ -307,7 +308,8 @@ String _listDirInWorker({
       if (budget.exceeded) break;
       final name = p.basename(e.path);
       final relPosix = p.relative(e.path, from: rootPath).replaceAll(r'\', '/');
-      if (!isIgnoredEntry(relPosix, name, giPatterns, showHidden: showHidden)) {
+      if (!isIgnoredEntry(relPosix, name, giPatterns, showHidden: showHidden) &&
+          access.isAllowed(e.path)) {
         visible.add((name: name, path: e.path, isDir: e is Directory));
       }
     }
@@ -617,19 +619,113 @@ String _formatLocalTime(DateTime dt) {
   return '${l.year}-${two(l.month)}-${two(l.day)} ${two(l.hour)}:${two(l.minute)}:${two(l.second)}';
 }
 
+const int _kStatMaxFullReadBytes = 2 * 1024 * 1024;
+const int _kStatMaxStreamCountBytes = 64 * 1024 * 1024;
+
+Map<String, dynamic> _statLargeFileInWorker(String filePath, int totalSize) {
+  final f = File(filePath);
+  final raf = f.openSync(mode: FileMode.read);
+  try {
+    final sampleLen = min(totalSize, 8192);
+    final sample = raf.readSync(sampleLen);
+    if (isBinaryBytes(sample)) {
+      return const {'is_binary': true};
+    }
+
+    var hasCrlf = false;
+    for (var i = 0; i < sample.length - 1; i++) {
+      if (sample[i] == 13 && sample[i + 1] == 10) {
+        hasCrlf = true;
+        break;
+      }
+    }
+    var encoding = 'utf-8';
+    if (sample.length >= 3 &&
+        sample[0] == 0xEF &&
+        sample[1] == 0xBB &&
+        sample[2] == 0xBF) {
+      encoding = 'utf-8';
+    } else {
+      try {
+        utf8.decode(sample, allowMalformed: false);
+        encoding = 'utf-8';
+      } catch (_) {
+        encoding = 'gbk';
+      }
+    }
+
+    if (totalSize > _kStatMaxStreamCountBytes) {
+      var sampleLines = 0;
+      for (final b in sample) {
+        if (b == 10) sampleLines++;
+      }
+      final estLines = sample.isEmpty
+          ? 0
+          : max(1, (sampleLines * (totalSize / sample.length)).round());
+      return {
+        'is_binary': false,
+        'encoding': encoding,
+        'newline': hasCrlf ? 'CRLF' : 'LF',
+        'estimated_lines': estLines,
+        'estimated_tokens': max(1, totalSize ~/ 4),
+        'sampled': true,
+      };
+    }
+
+    // Stream-count newline bytes in 64KB chunks with O(1) memory
+    raf.setPositionSync(0);
+    final buf = Uint8List(65536);
+    var newlineCount = 0;
+    var lastByte = -1;
+    while (true) {
+      final n = raf.readIntoSync(buf);
+      if (n <= 0) break;
+      for (var i = 0; i < n; i++) {
+        if (buf[i] == 10) newlineCount++;
+      }
+      lastByte = buf[n - 1];
+    }
+    final totalLines = totalSize == 0
+        ? 0
+        : (lastByte == 10 ? newlineCount : newlineCount + 1);
+    return {
+      'is_binary': false,
+      'encoding': encoding,
+      'newline': hasCrlf ? 'CRLF' : 'LF',
+      'total_lines': totalLines,
+      'estimated_tokens': max(1, totalSize ~/ 4),
+    };
+  } finally {
+    raf.closeSync();
+  }
+}
+
+final Map<String, ({String? path, DateTime checkedAt})> _execPathCache = {};
+
 String? _findExecutableInPath(String cmd) {
+  final cached = _execPathCache[cmd];
+  if (cached != null &&
+      DateTime.now().difference(cached.checkedAt).inSeconds < 60) {
+    return cached.path;
+  }
   final exeNames = Platform.isWindows ? ['$cmd.exe', '$cmd.cmd', cmd] : [cmd];
   final pathEnv = Platform.environment['PATH'] ?? '';
   final sep = Platform.isWindows ? ';' : ':';
+  String? found;
   for (final dir in pathEnv.split(sep)) {
     final trimmed = dir.trim();
     if (trimmed.isEmpty) continue;
     for (final name in exeNames) {
       final f = File(p.join(trimmed, name));
-      if (f.existsSync()) return f.path;
+      if (f.existsSync()) {
+        found = f.path;
+        break;
+      }
     }
+    if (found != null) break;
   }
-  return null;
+  _execPathCache[cmd] = (path: found, checkedAt: DateTime.now());
+  return found;
 }
 
 void registerFileTools(
@@ -740,20 +836,34 @@ void registerFileTools(
         'modified_time': _formatLocalTime(st.modified),
       };
       if (st.isFile) {
-        try {
-          final dec = await PrivFs.readText(targetPath);
-          final lines = splitLinesNoEol(dec.text);
+        if (st.size <= _kStatMaxFullReadBytes) {
+          try {
+            final dec = await PrivFs.readText(targetPath);
+            final lines = splitLinesNoEol(dec.text);
+            info.addAll({
+              'is_binary': false,
+              'encoding': dec.encoding == 'utf-8-bom' ? 'utf-8' : dec.encoding,
+              'newline': dec.newline == '\r\n' ? 'CRLF' : 'LF',
+              'total_lines': lines.length,
+              'total_chars': dec.text.length,
+              'estimated_tokens': max(1, dec.text.length ~/ 4),
+            });
+          } on FormatException {
+            info['is_binary'] = true;
+          } catch (_) {}
+        } else if (!await PrivFs.useBridgeForPath(targetPath)) {
+          try {
+            final largeStats = await Isolate.run(
+              () => _statLargeFileInWorker(targetPath, st.size),
+            );
+            info.addAll(largeStats);
+          } catch (_) {}
+        } else {
           info.addAll({
-            'is_binary': false,
-            'encoding': dec.encoding == 'utf-8-bom' ? 'utf-8' : dec.encoding,
-            'newline': dec.newline == '\r\n' ? 'CRLF' : 'LF',
-            'total_lines': lines.length,
-            'total_chars': dec.text.length,
-            'estimated_tokens': max(1, dec.text.length ~/ 4),
+            'estimated_tokens': max(1, st.size ~/ 4),
+            'skipped_content_scan': true,
           });
-        } on FormatException {
-          info['is_binary'] = true;
-        } catch (_) {}
+        }
       }
       return jsonEncoder.convert(info);
     },
@@ -824,12 +934,17 @@ void registerFileTools(
       final maxLines =
           (int.tryParse('${args['max_lines_per_file'] ?? 150}') ?? 150)
               .clamp(1, 500);
+      final readEntries = await Future.wait(
+        rawList.map((item) async {
+          final pStr = item.toString();
+          final res =
+              await readFileImpl(rawPath: pStr, offset: 1, limit: maxLines);
+          return (pStr, res);
+        }),
+      );
       final chunks = <String>[];
       var totalChars = 0;
-      for (final item in rawList) {
-        final pStr = item.toString();
-        final res =
-            await readFileImpl(rawPath: pStr, offset: 1, limit: maxLines);
+      for (final (pStr, res) in readEntries) {
         if (totalChars + res.length > config.maxReadChars) {
           chunks.add(
             '=== $pStr ===\n[Skipped: batch character budget reached; read individually]',
@@ -895,6 +1010,7 @@ void registerFileTools(
 
       final giPatterns = await loadGitignorePatternsPath(rootPath);
       if (!await PrivFs.useBridgeForPath(rootPath)) {
+        final access = _FsAccessSnapshot.capture(config);
         return Isolate.run(
           () => _listDirInWorker(
             rootPath: rootPath,
@@ -902,6 +1018,7 @@ void registerFileTools(
             showHidden: showHidden,
             maxEntries: maxEntries,
             giPatterns: giPatterns,
+            access: access,
           ),
         );
       }
@@ -938,11 +1055,12 @@ void registerFileTools(
           final relPosix =
               p.relative(e.path, from: rootPath).replaceAll(r'\', '/');
           if (!isIgnoredEntry(
-            relPosix,
-            e.name,
-            giPatterns,
-            showHidden: showHidden,
-          )) {
+                relPosix,
+                e.name,
+                giPatterns,
+                showHidden: showHidden,
+              ) &&
+              checkAccess(e.path, config) == null) {
             visible.add(e);
           }
         }
@@ -1169,16 +1287,20 @@ void registerFileTools(
         return 'Error: Path does not exist: $targetPath';
       }
 
-      // Fast path via ripgrep on desktop/sandbox when not using privileged bridge
+      // Fast path via ripgrep on desktop/sandbox (enabled even when allowSecrets=false
+      // by passing explicit secret-file exclusions AND post-filtering every path via _FsAccessSnapshot).
       final rgBin = _findExecutableInPath('rg');
-      if (rgBin != null &&
-          !PrivilegedExecutor.instance.isActive &&
-          getEffectivePolicy(config).allowSecrets) {
+      if (rgBin != null && !await PrivFs.useBridgeForPath(targetPath)) {
+        final access = _FsAccessSnapshot.capture(config);
         final rgArgs = <String>[
+          '--with-filename',
+          '--null',
           '--line-number',
           '--no-heading',
           '--color',
           'never',
+          '--max-filesize',
+          '8M',
           if (!caseSensitive) '--ignore-case',
           if (!useRegex) '--fixed-strings',
           if (contextLines > 0) ...['-C', '$contextLines'],
@@ -1186,8 +1308,13 @@ void registerFileTools(
             '--glob',
             globFilter,
           ],
+          if (!st.isFile && !access.allowSecrets) ...[
+            for (final pat in secretFilenamePatterns) ...['--glob', '!$pat'],
+            for (final dir in secretDirParts) ...['--glob', '!**/$dir/**'],
+          ],
           '--max-count',
           '$maxResults',
+          '--',
           pattern,
           targetPath,
         ];
@@ -1198,17 +1325,45 @@ void registerFileTools(
             stdoutEncoding: null,
             stderrEncoding: null,
           ).timeout(const Duration(seconds: 20));
-          final out = decodeBytesSmart(res.stdout as List<int>).trim();
-          if (res.exitCode == 1 || out.isEmpty) {
+          final rawOut = decodeBytesSmart(res.stdout as List<int>);
+          if (res.exitCode == 1 || rawOut.trim().isEmpty) {
             return "No matches found for '$pattern' in $targetPath.";
           }
           if (res.exitCode == 0) {
-            final lines = out.split(RegExp(r'\r?\n'));
+            final filteredLines = <String>[];
             final cap = maxResults * (1 + 2 * contextLines);
-            if (lines.length > cap) {
-              return '${lines.take(cap).join('\n')}\n... [Truncated output; refine query or glob]';
+            var truncated = false;
+            for (final rawLine in rawOut.split(RegExp(r'\r?\n'))) {
+              if (rawLine.isEmpty) continue;
+              if (rawLine == '--') {
+                if (filteredLines.isNotEmpty && filteredLines.last != '--') {
+                  filteredLines.add('--');
+                }
+                continue;
+              }
+              final nulIdx = rawLine.indexOf('\x00');
+              if (nulIdx > 0) {
+                final fp = rawLine.substring(0, nulIdx);
+                if (!access.isAllowed(fp)) continue;
+                final rest = rawLine.substring(nulIdx + 1);
+                final sepIdx = rest.indexOf(RegExp(r'[:\-]'));
+                final sep = (sepIdx >= 0 && rest[sepIdx] == '-') ? '-' : ':';
+                filteredLines.add('$fp$sep$rest');
+              } else {
+                filteredLines.add(rawLine);
+              }
+              if (filteredLines.length >= cap) {
+                truncated = true;
+                break;
+              }
             }
-            return lines.join('\n');
+            if (filteredLines.isEmpty) {
+              return "No matches found for '$pattern' in $targetPath.";
+            }
+            if (truncated) {
+              return '${filteredLines.join('\n')}\n... [Truncated output; refine query or glob]';
+            }
+            return filteredLines.join('\n');
           }
         } catch (_) {}
       }

@@ -105,13 +105,32 @@ class _SubMcpGatewayPageState extends State<SubMcpGatewayPage> {
     final disabled = ((server['disabled_tools'] as List?) ?? const [])
         .map((e) => e.toString())
         .toSet();
-    if (enableTool) {
-      disabled.remove(toolName);
+    final allowed = ((server['allowed_tools'] as List?) ?? const [])
+        .map((e) => e.toString())
+        .toSet();
+    if (allowed.isNotEmpty) {
+      if (enableTool) {
+        allowed.add(toolName);
+        disabled.remove(toolName);
+      } else {
+        if (allowed.length > 1) {
+          allowed.remove(toolName);
+        } else {
+          disabled.add(toolName);
+        }
+      }
     } else {
-      disabled.add(toolName);
+      if (enableTool) {
+        disabled.remove(toolName);
+      } else {
+        disabled.add(toolName);
+      }
     }
     final nextEntry = Map<String, dynamic>.from(server)
       ..['disabled_tools'] = disabled.toList();
+    if (allowed.isNotEmpty) {
+      nextEntry['allowed_tools'] = allowed.toList();
+    }
     await widget.backend.upsertSubMcp(
       nextEntry,
       oldName: (server['name'] ?? '').toString(),
@@ -400,6 +419,9 @@ class _SubMcpGatewayPageState extends State<SubMcpGatewayPage> {
         .map((e) => Map<String, dynamic>.from(e))
         .toList();
     final disabledSet = ((s['disabled_tools'] as List?) ?? const [])
+        .map((e) => e.toString())
+        .toSet();
+    final allowedSet = ((s['allowed_tools'] as List?) ?? const [])
         .map((e) => e.toString())
         .toSet();
     final open = _openDrawers.contains(name);
@@ -798,9 +820,13 @@ class _SubMcpGatewayPageState extends State<SubMcpGatewayPage> {
                         ),
                       _SubMcpToolRow(
                         tool: tools[ti],
-                        enabled: !disabledSet.contains(
-                          (tools[ti]['name'] ?? '').toString(),
-                        ),
+                        enabled: (allowedSet.isEmpty ||
+                                allowedSet.contains(
+                                  (tools[ti]['name'] ?? '').toString(),
+                                )) &&
+                            !disabledSet.contains(
+                              (tools[ti]['name'] ?? '').toString(),
+                            ),
                         expanded: _expandedTools.contains(
                           '$name::${tools[ti]['name']}',
                         ),
@@ -1215,6 +1241,8 @@ class _SubMcpModalDialogState extends State<_SubMcpModalDialog> {
       'enabled': widget.existing?['enabled'] ?? true,
       if (widget.existing?['disabled_tools'] is List)
         'disabled_tools': widget.existing!['disabled_tools'],
+      if (widget.existing?['allowed_tools'] is List)
+        'allowed_tools': widget.existing!['allowed_tools'],
       'command': _cmdCtrl.text.trim(),
       'args': _argsList,
       'cwd': _cwdCtrl.text.trim(),

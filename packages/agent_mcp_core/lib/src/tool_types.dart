@@ -161,3 +161,48 @@ typedef RegisterToolFn = void Function({
   required ToolAnnotations annotations,
   required ToolHandler handler,
 });
+
+/// Cooperative cancellation token propagated via Dart `Zone` to in-flight tool
+/// calls when a client sends MCP `notifications/cancelled`.
+class McpCancelToken {
+  bool _cancelled = false;
+  String? _reason;
+  final List<void Function()> _listeners = [];
+
+  bool get isCancelled => _cancelled;
+  String? get reason => _reason;
+
+  void onCancel(void Function() cb) {
+    if (_cancelled) {
+      try {
+        cb();
+      } catch (_) {}
+      return;
+    }
+    _listeners.add(cb);
+  }
+
+  void cancel([String? reason]) {
+    if (_cancelled) return;
+    _cancelled = true;
+    _reason = reason;
+    final cbs = List<void Function()>.from(_listeners);
+    _listeners.clear();
+    for (final cb in cbs) {
+      try {
+        cb();
+      } catch (_) {}
+    }
+  }
+}
+
+const Object _cancelTokenZoneKey = #agentMcpCancelToken;
+
+T runWithCancelToken<T>(McpCancelToken token, T Function() body) {
+  return runZoned(body, zoneValues: {_cancelTokenZoneKey: token});
+}
+
+McpCancelToken? getCurrentCancelToken() {
+  final t = Zone.current[_cancelTokenZoneKey];
+  return t is McpCancelToken ? t : null;
+}

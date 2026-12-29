@@ -3,6 +3,7 @@ library;
 export 'src/auth.dart';
 export 'src/autostart.dart';
 export 'src/client_onboarding.dart';
+export 'src/client_tracker.dart';
 export 'src/clipboard_screen_tools.dart';
 export 'src/config.dart';
 export 'src/dashboard_api.dart';

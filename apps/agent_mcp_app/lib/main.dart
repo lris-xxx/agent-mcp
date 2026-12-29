@@ -12,6 +12,7 @@ import 'package:flutter/services.dart';
 import 'services/console_backend.dart';
 import 'theme/prism_theme.dart';
 import 'views/activity_page.dart';
+import 'views/connected_clients_dialog.dart';
 import 'views/exposure_page.dart';
 import 'views/installer_wizard.dart';
 import 'views/onboarding_wizard_dialog.dart';
@@ -358,6 +359,7 @@ class _ConsoleShellScreenState extends State<ConsoleShellScreen>
   Map<String, dynamic> _tunnelInfo = {'installed': false, 'tunnels': {}};
   Map<String, dynamic> _storageStats = {};
   Map<String, dynamic> _exposureSummary = const {'enabled': true, 'active_count': 0, 'items': <dynamic>[]};
+  Map<String, dynamic> _connectedClientsSummary = const {'active_count': 0, 'total_count': 0, 'blocked_count': 0};
   List<Map<String, dynamic>> _subMcps = [];
   final List<Map<String, dynamic>> _events = [];
 
@@ -607,6 +609,9 @@ class _ConsoleShellScreenState extends State<ConsoleShellScreen>
         if (widget.backend.supportsNodeSwitching) {
           await _openRemoteNodesDialog();
         }
+        break;
+      case 'connected_clients':
+        _openConnectedClientsDialog();
         break;
       case 'restart':
         await _restartService();
@@ -896,6 +901,7 @@ class _ConsoleShellScreenState extends State<ConsoleShellScreen>
         'c': st['config'],
         't': st['tunnels'],
         'e': st['exposures'],
+        'cc': st['connected_clients'],
       });
       if (sig == _lastStatusSignature) {
         return; // Zero setState / zero rebuild when idle!
@@ -945,6 +951,10 @@ class _ConsoleShellScreenState extends State<ConsoleShellScreen>
         }
         if (st['exposures'] is Map) {
           _exposureSummary = Map<String, dynamic>.from(st['exposures'] as Map);
+        }
+        if (st['connected_clients'] is Map) {
+          _connectedClientsSummary =
+              Map<String, dynamic>.from(st['connected_clients'] as Map);
         }
       });
     } on UnauthorizedConsoleException {
@@ -1106,6 +1116,20 @@ class _ConsoleShellScreenState extends State<ConsoleShellScreen>
       }
     }
     return false;
+  }
+
+  void _openConnectedClientsDialog() {
+    unawaited(
+      showConnectedClientsDialog(
+        context,
+        backend: widget.backend,
+        onToast: _showToast,
+        onChanged: () {
+          _lastStatusSignature = '';
+          unawaited(_refreshStatus());
+        },
+      ),
+    );
   }
 
   void _openAboutAndUpdates() {
@@ -1567,10 +1591,17 @@ class _ConsoleShellScreenState extends State<ConsoleShellScreen>
                             onTap: _togglingService ? null : _restartService,
                           ),
                           PrismMenuAction(
+                            label: '已连接客户端管控',
+                            badge:
+                                '${int.tryParse('${_connectedClientsSummary['active_count'] ?? 0}') ?? 0} 在线',
+                            icon: Icons.verified_user_outlined,
+                            dividerBefore: true,
+                            onTap: _openConnectedClientsDialog,
+                          ),
+                          PrismMenuAction(
                             label: '关于与版本更新',
                             badge: 'v${widget.backend.currentAppVersion}',
                             icon: Icons.verified_outlined,
-                            dividerBefore: true,
                             onTap: _openAboutAndUpdates,
                           ),
                         ],
@@ -2296,6 +2327,98 @@ class _ConsoleShellScreenState extends State<ConsoleShellScreen>
                                           onSelect: _selectTab,
                                         ),
                                         const Spacer(),
+                                        if (showLabels)
+                                          Opacity(
+                                            opacity: labelOpacity,
+                                            child: Padding(
+                                              padding: const EdgeInsets.only(
+                                                bottom: 2,
+                                              ),
+                                              child: Material(
+                                                color: Colors.transparent,
+                                                child: InkWell(
+                                                  onTap:
+                                                      _openConnectedClientsDialog,
+                                                  borderRadius:
+                                                      BorderRadius.circular(999),
+                                                  child: Padding(
+                                                    padding: const EdgeInsets
+                                                        .symmetric(
+                                                      horizontal: 12,
+                                                      vertical: 7.5,
+                                                    ),
+                                                    child: Row(
+                                                      children: [
+                                                        Icon(
+                                                          Icons
+                                                              .verified_user_outlined,
+                                                          size: 15,
+                                                          color: (int.tryParse(
+                                                                        '${_connectedClientsSummary['active_count'] ?? 0}',
+                                                                      ) ??
+                                                                      0) >
+                                                                  0
+                                                              ? c.sage
+                                                              : c.meta,
+                                                        ),
+                                                        const SizedBox(
+                                                          width: 8,
+                                                        ),
+                                                        Expanded(
+                                                          child: Text(
+                                                            '已连接客户端',
+                                                            maxLines: 1,
+                                                            overflow:
+                                                                TextOverflow
+                                                                    .ellipsis,
+                                                            style: sansStyle(
+                                                              c,
+                                                              size: 12.2,
+                                                              weight:
+                                                                  FontWeight
+                                                                      .w500,
+                                                              color: c.muted,
+                                                            ),
+                                                          ),
+                                                        ),
+                                                        Builder(
+                                                          builder: (_) {
+                                                            final active = int
+                                                                    .tryParse(
+                                                                  '${_connectedClientsSummary['active_count'] ?? 0}',
+                                                                ) ??
+                                                                0;
+                                                            final blocked = int
+                                                                    .tryParse(
+                                                                  '${_connectedClientsSummary['blocked_count'] ?? 0}',
+                                                                ) ??
+                                                                0;
+                                                            final txt = blocked >
+                                                                    0
+                                                                ? '$active 在线 · $blocked 拦截'
+                                                                : '$active 在线';
+                                                            return PrismPill(
+                                                              text: txt,
+                                                              fg: blocked > 0
+                                                                  ? c.danger
+                                                                  : (active > 0
+                                                                      ? c.sage
+                                                                      : c.meta),
+                                                              bg: blocked > 0
+                                                                  ? c.dangerBg
+                                                                  : (active > 0
+                                                                      ? c.sageBg
+                                                                      : c.paper2),
+                                                            );
+                                                          },
+                                                        ),
+                                                      ],
+                                                    ),
+                                                  ),
+                                                ),
+                                              ),
+                                            ),
+                                          ),
                                         if (showLabels)
                                           Opacity(
                                             opacity: labelOpacity,
@@ -4501,6 +4624,12 @@ class _GlobalCommandPaletteDialogState
         hint: '节点管理',
         icon: Icons.dns_rounded,
         payload: {'action': 'nodes'},
+      ),
+      (
+        title: '管理已连接客户端（查看 / 只读锁定 / 踢下线 / 吊销拉黑）',
+        hint: '安全管控',
+        icon: Icons.verified_user_outlined,
+        payload: {'action': 'connected_clients'},
       ),
       (
         title: '平滑重启 MCP 服务',

@@ -30,6 +30,8 @@ class StoragePaths {
       File(p.join(dataDir.path, 'sub_mcp_tokens.json'));
   late final File exposuresStateFile =
       File(p.join(dataDir.path, 'exposures_state.json'));
+  late final File clientBlocklistFile =
+      File(p.join(dataDir.path, 'client_blocklist.json'));
 
   StoragePaths(this.rootDir);
 
@@ -273,11 +275,17 @@ class AccessPolicy {
   final bool readOnly;
   final bool allowSecrets;
   final bool relaxedCommandAnnotations;
+  final String relaxedAnnotationsMode; // 'strict' | 'safe_read_and_submcp' | 'all'
   final bool allowAllRoots;
   final bool allowCommands;
   final bool allowProcesses;
   final bool allowExposures;
   final bool allowClipboardScreen;
+  final bool commandGuardEnabled;
+  final List<String> commandDenyPatterns;
+  final List<String> commandAllowPatterns;
+  final bool redactSensitiveOutputs;
+  final List<String> disabledBuiltinTools;
   final List<String> roots;
 
   const AccessPolicy({
@@ -287,13 +295,67 @@ class AccessPolicy {
     this.readOnly = false,
     this.allowSecrets = false,
     this.relaxedCommandAnnotations = false,
+    String? relaxedAnnotationsMode,
     bool? allowAllRoots,
     this.allowCommands = true,
     this.allowProcesses = true,
     this.allowExposures = true,
     this.allowClipboardScreen = true,
+    this.commandGuardEnabled = true,
+    this.commandDenyPatterns = const [],
+    this.commandAllowPatterns = const [],
+    this.redactSensitiveOutputs = true,
+    this.disabledBuiltinTools = const [],
     this.roots = const [],
-  }) : allowAllRoots = allowAllRoots ?? (roots.length == 0);
+  })  : relaxedAnnotationsMode = relaxedAnnotationsMode ??
+            (relaxedCommandAnnotations ? 'all' : 'strict'),
+        allowAllRoots = allowAllRoots ?? (roots.length == 0);
+
+  AccessPolicy copyWith({
+    String? profileId,
+    String? profileName,
+    String? host,
+    bool? readOnly,
+    bool? allowSecrets,
+    bool? relaxedCommandAnnotations,
+    String? relaxedAnnotationsMode,
+    bool? allowAllRoots,
+    bool? allowCommands,
+    bool? allowProcesses,
+    bool? allowExposures,
+    bool? allowClipboardScreen,
+    bool? commandGuardEnabled,
+    List<String>? commandDenyPatterns,
+    List<String>? commandAllowPatterns,
+    bool? redactSensitiveOutputs,
+    List<String>? disabledBuiltinTools,
+    List<String>? roots,
+  }) {
+    final nextRelaxed =
+        relaxedCommandAnnotations ?? this.relaxedCommandAnnotations;
+    return AccessPolicy(
+      profileId: profileId ?? this.profileId,
+      profileName: profileName ?? this.profileName,
+      host: host ?? this.host,
+      readOnly: readOnly ?? this.readOnly,
+      allowSecrets: allowSecrets ?? this.allowSecrets,
+      relaxedCommandAnnotations: nextRelaxed,
+      relaxedAnnotationsMode:
+          relaxedAnnotationsMode ?? this.relaxedAnnotationsMode,
+      allowAllRoots: allowAllRoots ?? this.allowAllRoots,
+      allowCommands: allowCommands ?? this.allowCommands,
+      allowProcesses: allowProcesses ?? this.allowProcesses,
+      allowExposures: allowExposures ?? this.allowExposures,
+      allowClipboardScreen: allowClipboardScreen ?? this.allowClipboardScreen,
+      commandGuardEnabled: commandGuardEnabled ?? this.commandGuardEnabled,
+      commandDenyPatterns: commandDenyPatterns ?? this.commandDenyPatterns,
+      commandAllowPatterns: commandAllowPatterns ?? this.commandAllowPatterns,
+      redactSensitiveOutputs:
+          redactSensitiveOutputs ?? this.redactSensitiveOutputs,
+      disabledBuiltinTools: disabledBuiltinTools ?? this.disabledBuiltinTools,
+      roots: roots ?? this.roots,
+    );
+  }
 
   List<String> get effectiveRoots => allowAllRoots ? const [] : roots;
 
@@ -320,11 +382,19 @@ AccessPolicy getEffectivePolicy(ServerConfig config) {
     readOnly: config.readOnly,
     allowSecrets: config.allowSecrets,
     relaxedCommandAnnotations: config.relaxedCommandAnnotations,
+    relaxedAnnotationsMode: config.relaxedAnnotationsMode,
     allowAllRoots: config.allowAllRoots,
     allowCommands: config.allowCommands,
     allowProcesses: config.allowProcesses,
     allowExposures: config.allowExposures,
     allowClipboardScreen: config.allowClipboardScreen,
+    commandGuardEnabled: config.commandGuardEnabled,
+    commandDenyPatterns: List<String>.unmodifiable(config.commandDenyPatterns),
+    commandAllowPatterns:
+        List<String>.unmodifiable(config.commandAllowPatterns),
+    redactSensitiveOutputs: config.redactSensitiveOutputs,
+    disabledBuiltinTools:
+        List<String>.unmodifiable(config.disabledBuiltinTools),
     roots: List<String>.unmodifiable(config.roots),
   );
 }
@@ -366,11 +436,41 @@ const List<String> kDefaultOAuthRedirectUris = <String>[
   'https://vertexaisearch.cloud.google.com/**',
   'https://*.claude.ai/**',
   'https://claude.ai/**',
+  'https://*.anthropic.com/**',
+  'claude://**',
   'https://chatgpt.com/**',
   'https://*.openai.com/**',
   'cursor://**',
   'vscode://**',
 ];
+
+String normalizeRelaxedAnnotationsMode(
+  dynamic rawMode, {
+  required bool relaxedFlag,
+}) {
+  final m = (rawMode ?? '').toString().trim().toLowerCase();
+  if (m == 'all' || m == 'safe_read_and_submcp' || m == 'strict') {
+    return m;
+  }
+  return relaxedFlag ? 'all' : 'strict';
+}
+
+List<String> parseConfigStringList(dynamic raw) {
+  if (raw is List) {
+    return raw
+        .map((e) => e.toString().trim())
+        .where((s) => s.isNotEmpty)
+        .toList();
+  }
+  if (raw is String && raw.trim().isNotEmpty) {
+    return raw
+        .split(RegExp(r'[\r\n,;]+'))
+        .map((e) => e.trim())
+        .where((s) => s.isNotEmpty)
+        .toList();
+  }
+  return const <String>[];
+}
 
 class ServerConfig {
   String serverName;
@@ -397,10 +497,16 @@ class ServerConfig {
   bool readOnly;
   bool allowSecrets;
   bool relaxedCommandAnnotations;
+  String relaxedAnnotationsMode;
   bool allowCommands;
   bool allowProcesses;
   bool allowExposures;
   bool allowClipboardScreen;
+  bool commandGuardEnabled;
+  List<String> commandDenyPatterns;
+  List<String> commandAllowPatterns;
+  bool redactSensitiveOutputs;
+  List<String> disabledBuiltinTools;
   int maxReadChars;
   int maxCmdChars;
   int defaultTimeout;
@@ -435,10 +541,16 @@ class ServerConfig {
     this.readOnly = false,
     this.allowSecrets = false,
     this.relaxedCommandAnnotations = false,
+    String? relaxedAnnotationsMode,
     this.allowCommands = true,
     this.allowProcesses = true,
     this.allowExposures = true,
     this.allowClipboardScreen = true,
+    this.commandGuardEnabled = true,
+    List<String>? commandDenyPatterns,
+    List<String>? commandAllowPatterns,
+    this.redactSensitiveOutputs = true,
+    List<String>? disabledBuiltinTools,
     this.maxReadChars = 60000,
     this.maxCmdChars = 15000,
     this.defaultTimeout = 60,
@@ -455,6 +567,13 @@ class ServerConfig {
         oauthAllowAllRedirects = oauthAllowAllRedirects ?? false,
         profiles = profiles ?? [],
         roots = roots ?? [],
+        relaxedAnnotationsMode = normalizeRelaxedAnnotationsMode(
+          relaxedAnnotationsMode,
+          relaxedFlag: relaxedCommandAnnotations,
+        ),
+        commandDenyPatterns = commandDenyPatterns ?? [],
+        commandAllowPatterns = commandAllowPatterns ?? [],
+        disabledBuiltinTools = disabledBuiltinTools ?? [],
         allowAllRoots = allowAllRoots ?? (roots == null || roots.isEmpty),
         configFile = configFile ?? StoragePaths.instance.defaultConfigFile;
 
@@ -520,10 +639,27 @@ class ServerConfig {
       readOnly: saved['read_only'] == true,
       allowSecrets: saved['allow_secrets'] == true,
       relaxedCommandAnnotations: saved['relaxed_command_annotations'] == true,
+      relaxedAnnotationsMode: normalizeRelaxedAnnotationsMode(
+        saved['relaxed_annotations_mode'],
+        relaxedFlag: saved['relaxed_command_annotations'] == true,
+      ),
       allowCommands: saved['allow_commands'] != false,
       allowProcesses: saved['allow_processes'] != false,
       allowExposures: saved['allow_exposures'] != false,
       allowClipboardScreen: saved['allow_clipboard_screen'] != false,
+      commandGuardEnabled: saved['command_guard_enabled'] != false,
+      commandDenyPatterns: parseConfigStringList(saved['command_deny_patterns']),
+      commandAllowPatterns:
+          parseConfigStringList(saved['command_allow_patterns']),
+      redactSensitiveOutputs: saved['redact_sensitive_outputs'] != false,
+      disabledBuiltinTools:
+          parseConfigStringList(saved['disabled_builtin_tools']),
+      maxReadChars:
+          (int.tryParse('${saved['max_read_chars'] ?? 60000}') ?? 60000)
+              .clamp(4000, 500000),
+      maxCmdChars:
+          (int.tryParse('${saved['max_cmd_chars'] ?? 15000}') ?? 15000)
+              .clamp(2000, 200000),
       defaultTimeout:
           (int.tryParse('${saved['default_timeout'] ?? 60}') ?? 60).clamp(1, 600),
       logLevel: (saved['log_level'] ?? 'INFO').toString().toUpperCase(),
@@ -921,10 +1057,19 @@ Map<String, dynamic> normalizeProfile(
     'read_only': raw['read_only'] == true,
     'allow_secrets': raw['allow_secrets'] == true,
     'relaxed_command_annotations': raw['relaxed_command_annotations'] == true,
+    'relaxed_annotations_mode': normalizeRelaxedAnnotationsMode(
+      raw['relaxed_annotations_mode'],
+      relaxedFlag: raw['relaxed_command_annotations'] == true,
+    ),
     'allow_commands': raw['allow_commands'] != false,
     'allow_processes': raw['allow_processes'] != false,
     'allow_exposures': raw['allow_exposures'] != false,
     'allow_clipboard_screen': raw['allow_clipboard_screen'] != false,
+    'command_guard_enabled': raw['command_guard_enabled'] != false,
+    'command_deny_patterns': parseStringList(raw['command_deny_patterns']),
+    'command_allow_patterns': parseStringList(raw['command_allow_patterns']),
+    'redact_sensitive_outputs': raw['redact_sensitive_outputs'] != false,
+    'disabled_builtin_tools': parseStringList(raw['disabled_builtin_tools']),
     'allow_all_roots': allowAllRoots,
     'roots': parsedRoots,
   };
@@ -1038,16 +1183,55 @@ String expandUserPath(String rawPath) {
   return s;
 }
 
-String expandAndResolvePath(String rawPath) {
+String expandAndResolvePath(String rawPath) =>
+    _expandAndResolvePathDepth(rawPath, 0);
+
+String _expandAndResolvePathDepth(String rawPath, int depth) {
   final expanded = expandUserPath(rawPath);
-  final abs = p.isAbsolute(expanded)
-      ? expanded
-      : p.join(Directory.current.path, expanded);
+  final abs = p.normalize(
+    p.isAbsolute(expanded)
+        ? expanded
+        : p.join(Directory.current.path, expanded),
+  );
+  if (depth > 8) return p.normalize(p.absolute(abs));
   try {
-    final f = File(abs);
-    if (f.existsSync()) return f.resolveSymbolicLinksSync();
-    final d = Directory(abs);
-    if (d.existsSync()) return d.resolveSymbolicLinksSync();
+    final followedType = FileSystemEntity.typeSync(abs, followLinks: true);
+    if (followedType != FileSystemEntityType.notFound) {
+      if (followedType == FileSystemEntityType.directory) {
+        return Directory(abs).resolveSymbolicLinksSync();
+      }
+      return File(abs).resolveSymbolicLinksSync();
+    }
+
+    // Handle dangling symlinks so a broken link inside an allowed root cannot
+    // be used to create or target files outside the allowed root.
+    final rawType = FileSystemEntity.typeSync(abs, followLinks: false);
+    if (rawType == FileSystemEntityType.link) {
+      final linkTarget = Link(abs).targetSync();
+      final resolvedTarget = p.isAbsolute(linkTarget)
+          ? linkTarget
+          : p.join(p.dirname(abs), linkTarget);
+      return _expandAndResolvePathDepth(resolvedTarget, depth + 1);
+    }
+
+    // Target does not exist yet (e.g., create_file): walk up to the nearest
+    // existing ancestor so parent symlinks AND Windows 8.3 short paths
+    // (e.g., HSPCAD~1 -> hspcadmin) resolve consistently.
+    final trailing = <String>[];
+    var cur = abs;
+    while (true) {
+      final parent = p.dirname(cur);
+      if (parent == cur) break;
+      trailing.add(p.basename(cur));
+      cur = parent;
+      final ancType = FileSystemEntity.typeSync(cur, followLinks: true);
+      if (ancType != FileSystemEntityType.notFound) {
+        final resolvedAnc = ancType == FileSystemEntityType.directory
+            ? Directory(cur).resolveSymbolicLinksSync()
+            : File(cur).resolveSymbolicLinksSync();
+        return p.normalize(p.joinAll([resolvedAnc, ...trailing.reversed]));
+      }
+    }
   } catch (_) {}
   return p.normalize(p.absolute(abs));
 }
@@ -1109,8 +1293,18 @@ bool matchesRootWhitelistRule(String resolvedTarget, String rawRule) {
   final absPat = p.isAbsolute(expandedPat)
       ? expandedPat
       : p.join(Directory.current.absolute.path, expandedPat);
+  // Resolve the concrete non-wildcard ancestor prefix so Windows 8.3 short
+  // paths and symlinks match `resolvedTarget` identically.
+  String resolvedAbsPat = absPat;
+  final patParts = p.split(absPat);
+  var firstWildIdx = patParts.indexWhere(containsPathWildcard);
+  if (firstWildIdx > 0) {
+    final concretePrefix = p.joinAll(patParts.sublist(0, firstWildIdx));
+    final resolvedPrefix = expandAndResolvePath(concretePrefix);
+    resolvedAbsPat = p.joinAll([resolvedPrefix, ...patParts.sublist(firstWildIdx)]);
+  }
   final targetNorm = normSlashes(p.normalize(p.absolute(resolvedTarget)));
-  final patNorm = normSlashes(absPat);
+  final patNorm = normSlashes(resolvedAbsPat);
   final cs = !Platform.isWindows;
 
   if (wildcardMatch(targetNorm, patNorm, caseSensitive: cs)) {

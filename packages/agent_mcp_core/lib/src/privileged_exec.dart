@@ -529,7 +529,31 @@ class PrivFs {
     if (createParents) {
       await f.parent.create(recursive: true);
     }
-    await f.writeAsBytes(bytes, flush: false);
+    // Atomic write via sibling temp file + flush + rename to avoid half-written
+    // or truncated files on crash or concurrent interruption.
+    final tmpPath =
+        '${f.path}.agentmcp.${DateTime.now().microsecondsSinceEpoch}.tmp';
+    final tmp = File(tmpPath);
+    try {
+      await tmp.writeAsBytes(bytes, flush: true);
+      try {
+        await tmp.rename(f.path);
+      } on FileSystemException {
+        await f.writeAsBytes(bytes, flush: true);
+        if (await tmp.exists()) {
+          try {
+            await tmp.delete();
+          } catch (_) {}
+        }
+      }
+    } catch (_) {
+      if (await tmp.exists()) {
+        try {
+          await tmp.delete();
+        } catch (_) {}
+      }
+      await f.writeAsBytes(bytes, flush: true);
+    }
     return bytes.length;
   }
 

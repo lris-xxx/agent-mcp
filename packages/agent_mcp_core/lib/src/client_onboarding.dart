@@ -77,6 +77,8 @@ class ClientOnboardingManager {
     final cursorPath = p.join(home, '.cursor', 'mcp.json');
     final windsurfPath = p.join(home, '.codeium', 'windsurf', 'mcp_config.json');
     final claudeCodePath = p.join(home, '.claude.json');
+    final geminiCliPath = p.join(home, '.gemini', 'settings.json');
+    final antigravityPath = p.join(home, '.gemini', 'antigravity', 'mcp_config.json');
 
     bool parentOrFileExists(String filePath) {
       final f = File(filePath);
@@ -90,6 +92,27 @@ class ClientOnboardingManager {
         rootKey: 'mcpServers',
         configPath: claudeDesktopPath,
         installed: parentOrFileExists(claudeDesktopPath),
+      ),
+      AiClientTarget(
+        id: 'claude_code',
+        label: 'Claude Code CLI (~/.claude.json)',
+        rootKey: 'mcpServers',
+        configPath: claudeCodePath,
+        installed: File(claudeCodePath).existsSync(),
+      ),
+      AiClientTarget(
+        id: 'gemini_cli',
+        label: 'Gemini CLI (~/.gemini/settings.json)',
+        rootKey: 'mcpServers',
+        configPath: geminiCliPath,
+        installed: parentOrFileExists(geminiCliPath),
+      ),
+      AiClientTarget(
+        id: 'antigravity',
+        label: 'Antigravity (~/.gemini/antigravity/mcp_config.json)',
+        rootKey: 'mcpServers',
+        configPath: antigravityPath,
+        installed: parentOrFileExists(antigravityPath),
       ),
       AiClientTarget(
         id: 'cursor',
@@ -111,13 +134,6 @@ class ClientOnboardingManager {
         rootKey: 'mcpServers',
         configPath: windsurfPath,
         installed: parentOrFileExists(windsurfPath),
-      ),
-      AiClientTarget(
-        id: 'claude_code',
-        label: 'Claude Code CLI (~/.claude.json)',
-        rootKey: 'mcpServers',
-        configPath: claudeCodePath,
-        installed: File(claudeCodePath).existsSync(),
       ),
     ];
   }

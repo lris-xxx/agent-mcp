@@ -7,6 +7,25 @@ import 'config.dart';
 
 const String jsonEventPrefix = '@@MCP_EVENT@@';
 
+/// Detects a detached Windows GUI executable (including renamed builds such as
+/// `computer_use.exe`) without hardcoding `agent_mcp_app.exe`.
+bool isDetachedWindowsGuiHost() {
+  if (!Platform.isWindows) return false;
+  final exe = Platform.resolvedExecutable.toLowerCase();
+  if (exe.endsWith('agent_mcp_app.exe')) return true;
+  if (exe.endsWith('dart.exe') ||
+      exe.endsWith('dartaotruntime.exe') ||
+      exe.endsWith('agent-mcp.exe') ||
+      exe.endsWith('flutter_tester.exe')) {
+    return false;
+  }
+  try {
+    return !stderr.hasTerminal;
+  } catch (_) {
+    return true;
+  }
+}
+
 class StructuredEventBus {
   static final StructuredEventBus instance = StructuredEventBus._();
   StructuredEventBus._();
@@ -17,10 +36,7 @@ class StructuredEventBus {
       StreamController<Map<String, dynamic>>.broadcast();
 
   bool emitStderrJsonEvents = Platform.environment['MCP_JSON_EVENTS'] == '1' &&
-      !(Platform.isWindows &&
-          Platform.resolvedExecutable
-              .toLowerCase()
-              .endsWith('agent_mcp_app.exe'));
+      !isDetachedWindowsGuiHost();
 
   Stream<Map<String, dynamic>> get stream => _controller.stream;
 
@@ -70,8 +86,10 @@ class McpLogger {
   bool useColor = true;
   File? logFile;
   IOSink? _logSink;
-  bool quietStderr = Platform.isWindows &&
-      Platform.resolvedExecutable.toLowerCase().endsWith('agent_mcp_app.exe');
+  int _approxLogBytes = 0;
+  static const int maxLogFileBytes = 10 * 1024 * 1024;
+  static const int maxRotatedLogFiles = 3;
+  bool quietStderr = isDetachedWindowsGuiHost();
 
   void configure({
     required String name,
@@ -82,12 +100,12 @@ class McpLogger {
   }) {
     serverName = name;
     minLevel = _parseLevel(levelName);
-    final isWinGuiExe = Platform.isWindows &&
-        Platform.resolvedExecutable.toLowerCase().endsWith('agent_mcp_app.exe');
+    final isWinGuiExe = isDetachedWindowsGuiHost();
     quietStderr = quiet || isWinGuiExe;
-    useColor = !noColor && stderr.hasTerminal;
+    useColor = !noColor && !isWinGuiExe && _safeHasTerminal();
     final prevSink = _logSink;
     _logSink = null;
+    _approxLogBytes = 0;
     if (prevSink != null) {
       unawaited(prevSink.close().catchError((_) {}));
     }
@@ -96,14 +114,54 @@ class McpLogger {
       final f = File(resolved);
       f.parent.createSync(recursive: true);
       logFile = f;
-      try {
-        _logSink = f.openWrite(mode: FileMode.append);
-      } catch (_) {
-        _logSink = null;
-      }
+      _openLogSink(f);
     } else {
       logFile = null;
     }
+  }
+
+  static bool _safeHasTerminal() {
+    try {
+      return stderr.hasTerminal;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  void _openLogSink(File f) {
+    try {
+      _approxLogBytes = f.existsSync() ? f.lengthSync() : 0;
+      _logSink = f.openWrite(mode: FileMode.append);
+    } catch (_) {
+      _logSink = null;
+    }
+  }
+
+  void _rotateLogIfNeeded() {
+    final f = logFile;
+    if (f == null || _approxLogBytes < maxLogFileBytes) return;
+    final oldSink = _logSink;
+    _logSink = null;
+    _approxLogBytes = 0;
+    if (oldSink != null) {
+      unawaited(oldSink.close().catchError((_) {}));
+    }
+    try {
+      for (var i = maxRotatedLogFiles; i >= 1; i--) {
+        final src = i == 1 ? f : File('${f.path}.${i - 1}');
+        final dst = File('${f.path}.$i');
+        if (!src.existsSync()) continue;
+        if (dst.existsSync()) {
+          try {
+            dst.deleteSync();
+          } catch (_) {}
+        }
+        try {
+          src.renameSync(dst.path);
+        } catch (_) {}
+      }
+    } catch (_) {}
+    _openLogSink(f);
   }
 
   LogLevel _parseLevel(String raw) {
@@ -141,6 +199,10 @@ class McpLogger {
     if (_logSink != null) {
       try {
         _logSink!.writeln(plain);
+        _approxLogBytes += plain.length + 1;
+        if (_approxLogBytes >= maxLogFileBytes) {
+          _rotateLogIfNeeded();
+        }
       } catch (_) {
         _logSink = null;
       }
@@ -185,6 +247,51 @@ final RegExp _inlineBearerRe = RegExp(
   r'\b(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}',
   caseSensitive: false,
 );
+
+final RegExp _pemPrivateKeyRe = RegExp(
+  r'-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----',
+);
+
+final RegExp _highConfidenceSecretRe = RegExp(
+  r'\b(?:'
+  r'sk-ant-[A-Za-z0-9_-]{20,}|'
+  r'sk-(?:proj-)?[A-Za-z0-9_-]{20,}|'
+  r'gh[pousr]_[A-Za-z0-9]{20,}|'
+  r'github_pat_[A-Za-z0-9_]{20,}|'
+  r'AIza[0-9A-Za-z_-]{35}|'
+  r'AKIA[0-9A-Z]{16}|'
+  r'xox[baprs]-[0-9A-Za-z-]{10,}|'
+  r'eyJ[A-Za-z0-9_-]{12,}\.eyJ[A-Za-z0-9_-]{12,}\.[A-Za-z0-9_-]{12,}'
+  r')\b',
+);
+
+final RegExp _inlineSecretAssignRe = RegExp(
+  r'(\b(?:api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|password|passwd|devops_access_key|auth_token)\b\s*[:=]\s*["' "'" r']?)([^\s"' "'" r',;}{]{8,})',
+  caseSensitive: false,
+);
+
+/// Masks high-confidence credentials (PEM private keys, Bearer tokens, API keys,
+/// JWTs) in tool outputs returned to remote AI clients when `allow_secrets=false`.
+String redactSensitiveText(String text) {
+  if (text.isEmpty) return text;
+  var out = text;
+  if (out.contains('PRIVATE KEY-----')) {
+    out = out.replaceAll(_pemPrivateKeyRe, '[REDACTED PRIVATE KEY]');
+  }
+  if (_inlineBearerRe.hasMatch(out)) {
+    out = out.replaceAllMapped(_inlineBearerRe, (m) => '${m.group(1)}***');
+  }
+  if (_highConfidenceSecretRe.hasMatch(out)) {
+    out = out.replaceAll(_highConfidenceSecretRe, '[REDACTED_SECRET]');
+  }
+  if (_inlineSecretAssignRe.hasMatch(out)) {
+    out = out.replaceAllMapped(
+      _inlineSecretAssignRe,
+      (m) => '${m.group(1)}***',
+    );
+  }
+  return out;
+}
 
 bool isSensitiveKeyName(String key) {
   final kl = key.trim().toLowerCase();

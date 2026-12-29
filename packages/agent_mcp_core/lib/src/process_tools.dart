@@ -106,6 +106,8 @@ class ManagedProcess {
   final Completer<int> exitCompleter = Completer<int>();
   int? exitCodeValue;
   DateTime? endedAt;
+  int totalLinesEmitted = 0;
+  final List<Completer<void>> _activityWaiters = [];
 
   ManagedProcess({
     required this.processId,
@@ -119,10 +121,40 @@ class ManagedProcess {
 
   bool get isRunning => exitCodeValue == null;
 
+  /// Starting 0-based index of the oldest line still retained in [lines].
+  int get bufferStartIndex => max(0, totalLinesEmitted - lines.length);
+
   static const int maxLineChars = 4096;
 
-  void appendChunk(String decodedText) {
-    final split = decodedText.replaceAll('\r\n', '\n').split('\n');
+  void _notifyActivity() {
+    if (_activityWaiters.isEmpty) return;
+    final list = List<Completer<void>>.from(_activityWaiters);
+    _activityWaiters.clear();
+    for (final c in list) {
+      if (!c.isCompleted) c.complete();
+    }
+  }
+
+  /// Waits up to [timeout] for either new output beyond [knownTotalLines] or exit.
+  Future<void> waitForNewOutputOrExit(
+    int knownTotalLines,
+    Duration timeout,
+  ) async {
+    if (!isRunning || totalLinesEmitted > knownTotalLines) return;
+    final c = Completer<void>();
+    _activityWaiters.add(c);
+    try {
+      await Future.any([c.future, exitCompleter.future]).timeout(timeout);
+    } catch (_) {
+    } finally {
+      _activityWaiters.remove(c);
+    }
+  }
+
+  void appendChunk(String decodedText, {bool isStderr = false}) {
+    final cleaned = stripAnsiAndControlNoise(decodedText);
+    final split = cleaned.replaceAll('\r\n', '\n').split('\n');
+    var added = false;
     for (var i = 0; i < split.length; i++) {
       var line = split[i];
       if (i == split.length - 1 && line.isEmpty) continue;
@@ -130,10 +162,219 @@ class ManagedProcess {
         line =
             '${line.substring(0, maxLineChars)}... [line truncated, ${line.length} chars]';
       }
+      if (isStderr && line.isNotEmpty) {
+        line = '[stderr] $line';
+      }
       if (lines.length >= 5000) lines.removeFirst();
       lines.addLast(line);
+      totalLinesEmitted++;
+      added = true;
+    }
+    if (added) _notifyActivity();
+  }
+}
+
+final List<(RegExp, String)> _kDefaultDangerousCommandRules = [
+  (
+    RegExp(
+      r'(^|[;&|]\s*)(format\s+[a-zA-Z]:|diskpart\b|bcdedit\b|cipher\s+/w|mkfs(\.[a-z0-9]+)?\b)',
+      caseSensitive: false,
+    ),
+    'destructive disk/filesystem command',
+  ),
+  (
+    RegExp(r'\bdd\s+if=.*\bof=/dev/', caseSensitive: false),
+    'raw block device overwrite',
+  ),
+  (
+    RegExp(
+      r'\brm\s+-[a-zA-Z]*r[a-zA-Z]*f?\s+(/|\~|/home|/Users|[a-zA-Z]:[\\/])(\s|$)',
+      caseSensitive: false,
+    ),
+    'recursive delete targeting root or user home',
+  ),
+  (
+    RegExp(
+      r'\b(Remove-Item|ri|del|rm)\b[^\n]*-Recurse\b[^\n]*([a-zA-Z]:\\["' "'" r']?(\s|$)|\\\*|\$HOME\b|\$env:USERPROFILE\b)',
+      caseSensitive: false,
+    ),
+    'recursive PowerShell deletion targeting drive root or user profile',
+  ),
+  (
+    RegExp(
+      r'\b(rd|rmdir)\s+/s(\s+/q)?\s+["' "'" r']?[a-zA-Z]:\\["' "'" r']?(\s|$)',
+      caseSensitive: false,
+    ),
+    'recursive directory wipe targeting drive root',
+  ),
+  (
+    RegExp(
+      r'\breg(\.exe)?\s+delete\s+HK(LM|CU|CR|U|CC)\\',
+      caseSensitive: false,
+    ),
+    'Windows Registry deletion',
+  ),
+  (
+    RegExp(
+      r'\b(curl|wget|iwr|Invoke-WebRequest|Invoke-RestMethod)\b[^\n]*\|\s*(sh|bash|zsh|pwsh|powershell|iex|Invoke-Expression)\b',
+      caseSensitive: false,
+    ),
+    'remote download piped directly into shell execution',
+  ),
+  (
+    RegExp(
+      r'\b(powershell|pwsh)(\.exe)?\b[^\n]*\s+-(e|ec|enc|encodedcommand)\b',
+      caseSensitive: false,
+    ),
+    'obfuscated PowerShell -EncodedCommand invocation',
+  ),
+];
+
+final List<(RegExp, String)> _kSecretBlockingCommandRules = [
+  (
+    RegExp(
+      r'(mcp_config\.json|oauth_state\.json|mcp_sub_servers\.json|sub_mcp_tokens\.json|client_blocklist\.json)',
+      caseSensitive: false,
+    ),
+    'access to protected Agent MCP credential/config files',
+  ),
+  (
+    RegExp(
+      r'([\\/]\.ssh[\\/]id_|[\\/]\.aws[\\/]credentials|[\\/]\.gnupg[\\/])',
+      caseSensitive: false,
+    ),
+    'access to SSH/AWS/GPG private credentials',
+  ),
+  (
+    RegExp(
+      r'^\s*(set|env|printenv|Get-ChildItem\s+Env:|gci\s+env:|dir\s+env:|ls\s+env:)\s*$',
+      caseSensitive: false,
+    ),
+    'full environment variable dump while allow_secrets=false',
+  ),
+];
+
+/// Evaluates [command] against built-in safety rules and per-profile allow/deny
+/// regex lists. Returns a human-readable rejection reason, or `null` if allowed.
+String? checkCommandSafety(String command, AccessPolicy policy) {
+  final trimmed = command.trim();
+  if (trimmed.isEmpty) {
+    return 'Command cannot be empty.';
+  }
+
+  if (policy.commandAllowPatterns.isNotEmpty) {
+    var matchedAllow = false;
+    for (final rawPat in policy.commandAllowPatterns) {
+      try {
+        if (RegExp(rawPat, caseSensitive: false).hasMatch(trimmed)) {
+          matchedAllow = true;
+          break;
+        }
+      } catch (_) {}
+    }
+    if (!matchedAllow) {
+      return "Command blocked: does not match any allowed pattern in profile '${policy.profileName}'.";
     }
   }
+
+  for (final rawPat in policy.commandDenyPatterns) {
+    try {
+      if (RegExp(rawPat, caseSensitive: false).hasMatch(trimmed)) {
+        return "Command blocked by deny rule '$rawPat' on profile '${policy.profileName}'.";
+      }
+    } catch (_) {}
+  }
+
+  if (!policy.commandGuardEnabled) return null;
+
+  for (final (re, reason) in _kDefaultDangerousCommandRules) {
+    if (re.hasMatch(trimmed)) {
+      return 'Command blocked by safety guard ($reason). '
+          'Disable command_guard_enabled in profile settings only if you intentionally require this operation.';
+    }
+  }
+
+  if (!policy.allowSecrets) {
+    for (final (re, reason) in _kSecretBlockingCommandRules) {
+      if (re.hasMatch(trimmed)) {
+        return 'Command blocked by secret guard ($reason). '
+            'Enable allow_secrets on this profile if you intentionally need access.';
+      }
+    }
+  }
+  return null;
+}
+
+final RegExp _kSensitiveEnvNameRe = RegExp(
+  r'(TOKEN|SECRET|PASSWORD|PASSWD|API_?KEY|PRIVATE_?KEY|ACCESS_?KEY|AUTH_?KEY|CREDENTIAL|COOKIE|SESSION_?ID|OPENAI_|ANTHROPIC_|GEMINI_|AWS_SECRET|AWS_SESSION|AZURE_CLIENT|GH_TOKEN|GITHUB_TOKEN|GITLAB_TOKEN|NPM_TOKEN|PYPI_TOKEN|DEVOPS_ACCESS)',
+  caseSensitive: false,
+);
+
+const Set<String> _kSafeSystemEnvAllowlist = {
+  'PATH',
+  'PATHEXT',
+  'SYSTEMROOT',
+  'WINDIR',
+  'COMSPEC',
+  'TEMP',
+  'TMP',
+  'USERPROFILE',
+  'HOME',
+  'HOMEDRIVE',
+  'HOMEPATH',
+  'APPDATA',
+  'LOCALAPPDATA',
+  'PROGRAMFILES',
+  'PROGRAMFILES(X86)',
+  'PROGRAMDATA',
+  'COMPUTERNAME',
+  'USERNAME',
+  'OS',
+  'PROCESSOR_ARCHITECTURE',
+  'NUMBER_OF_PROCESSORS',
+  'JAVA_HOME',
+  'JAVA_TOOL_OPTIONS',
+  'MAVEN_HOME',
+  'M2_HOME',
+  'GOPATH',
+  'GOROOT',
+  'CARGO_HOME',
+  'RUSTUP_HOME',
+  'NVM_HOME',
+  'NVM_SYMLINK',
+  'PYTHONIOENCODING',
+  'PYTHONPATH',
+  'HTTP_PROXY',
+  'HTTPS_PROXY',
+  'NO_PROXY',
+  'ALL_PROXY',
+  'TERM',
+  'LANG',
+  'LC_ALL',
+};
+
+/// Returns a sanitized copy of host environment variables with sensitive keys
+/// stripped when `allow_secrets=false`, while preserving build/runtime tooling.
+Map<String, String> sanitizeSubprocessEnv(
+  Map<String, String> hostEnv,
+  AccessPolicy policy, {
+  Map<String, String>? extraEnv,
+}) {
+  final out = <String, String>{};
+  for (final e in hostEnv.entries) {
+    final upper = e.key.toUpperCase();
+    if (!policy.allowSecrets &&
+        !_kSafeSystemEnvAllowlist.contains(upper) &&
+        _kSensitiveEnvNameRe.hasMatch(upper)) {
+      continue;
+    }
+    out[e.key] = e.value;
+  }
+  out.putIfAbsent('PYTHONIOENCODING', () => 'utf-8');
+  if (extraEnv != null) {
+    out.addAll(extraEnv);
+  }
+  return out;
 }
 
 class ProcessManager {
@@ -145,19 +386,124 @@ class ProcessManager {
     return List.generate(8, (_) => hex[rng.nextInt(16)]).join();
   }
 
+  static String? _findWindowsExecutable(
+    List<String> candidates,
+    String nameInPath,
+  ) {
+    for (final c in candidates) {
+      if (File(c).existsSync()) return c;
+    }
+    final pathEnv = Platform.environment['PATH'] ?? '';
+    for (final dir in pathEnv.split(';')) {
+      final d = dir.trim();
+      if (d.isEmpty) continue;
+      final candidate = '$d\\$nameInPath';
+      if (File(candidate).existsSync()) {
+        if (nameInPath.toLowerCase() == 'bash.exe' &&
+            candidate.toLowerCase().contains(r'\system32\bash.exe')) {
+          continue;
+        }
+        return candidate;
+      }
+    }
+    return null;
+  }
+
+  static String _encodePowerShellCommand(String script) {
+    final units = script.codeUnits;
+    final bytes = Uint8List(units.length * 2);
+    for (var i = 0; i < units.length; i++) {
+      bytes[i * 2] = units[i] & 0xFF;
+      bytes[i * 2 + 1] = (units[i] >> 8) & 0xFF;
+    }
+    return base64Encode(bytes);
+  }
+
+  static String _wrapPowerShellUtf8(String command) {
+    return r'try { $utf8 = [System.Text.UTF8Encoding]::new($false); '
+        r'[Console]::InputEncoding = $utf8; '
+        r'[Console]::OutputEncoding = $utf8; '
+        r'$OutputEncoding = $utf8 } catch {}; '
+        r'$ProgressPreference = "SilentlyContinue"; '
+        '$command';
+  }
+
   (String, List<String>, bool) _resolveCommand(String command, String shell) {
+    final s = shell.trim().toLowerCase();
     if (Platform.isWindows) {
-      if (shell == 'powershell') {
+      if (s == 'powershell') {
+        final wrapped = _wrapPowerShellUtf8(command);
         return (
           'powershell.exe',
+          [
+            '-NoProfile',
+            '-NonInteractive',
+            '-EncodedCommand',
+            _encodePowerShellCommand(wrapped),
+          ],
+          false,
+        );
+      }
+      if (s == 'pwsh') {
+        final pwshExe = _findWindowsExecutable(
+          const [
+            r'C:\Program Files\PowerShell\7\pwsh.exe',
+            r'C:\Program Files\PowerShell\7-preview\pwsh.exe',
+          ],
+          'pwsh.exe',
+        );
+        if (pwshExe == null) {
+          throw ProcessException(
+            'pwsh',
+            [command],
+            "PowerShell 7 ('pwsh.exe') was not found on this Windows host. Use shell='powershell' or shell='cmd'.",
+          );
+        }
+        final wrapped = _wrapPowerShellUtf8(command);
+        return (
+          pwshExe,
+          [
+            '-NoProfile',
+            '-NonInteractive',
+            '-EncodedCommand',
+            _encodePowerShellCommand(wrapped),
+          ],
+          false,
+        );
+      }
+      if (s == 'bash' || s == 'sh') {
+        final pf = Platform.environment['ProgramFiles'] ?? r'C:\Program Files';
+        final pf86 = Platform.environment['ProgramFiles(x86)'] ??
+            r'C:\Program Files (x86)';
+        final bashExe = _findWindowsExecutable(
+          [
+            '$pf\\Git\\bin\\bash.exe',
+            '$pf\\Git\\usr\\bin\\bash.exe',
+            '$pf86\\Git\\bin\\bash.exe',
+            r'D:\Git\bin\bash.exe',
+          ],
+          'bash.exe',
+        );
+        if (bashExe == null) {
+          throw ProcessException(
+            s,
+            [command],
+            "No Git Bash executable found on Windows for shell='$s'. Use shell='powershell' or shell='cmd'.",
+          );
+        }
+        return (bashExe, ['-c', command], false);
+      }
+      return ('cmd.exe', ['/c', command], false);
+    } else {
+      if (s == 'pwsh') {
+        return (
+          'pwsh',
           ['-NoProfile', '-NonInteractive', '-Command', command],
           false,
         );
       }
-      return ('cmd.exe', ['/c', command], false);
-    } else {
-      if (shell == 'bash' || shell == 'sh' || shell == 'zsh') {
-        return (shell, ['-c', command], false);
+      if (s == 'bash' || s == 'sh' || s == 'zsh') {
+        return (s, ['-c', command], false);
       }
       final defaultSh = File('/bin/bash').existsSync()
           ? '/bin/bash'
@@ -198,6 +544,10 @@ class ProcessManager {
     required String cwd,
     String shell = 'auto',
     Map<String, String>? env,
+    AccessPolicy? policy,
+    bool closeStdinImmediately = false,
+    String? initialStdin,
+    bool trackInRegistry = true,
   }) async {
     _pruneExitedProcs();
     if (Platform.isAndroid &&
@@ -227,15 +577,15 @@ class ProcessManager {
         startedAt: DateTime.now(),
         isPrivileged: true,
       );
-      _procs[id] = mp;
+      if (trackInRegistry) _procs[id] = mp;
       return mp;
     }
 
-    final mergedEnv = Map<String, String>.from(Platform.environment);
-    mergedEnv.putIfAbsent('PYTHONIOENCODING', () => 'utf-8');
-    if (env != null) {
-      mergedEnv.addAll(env);
-    }
+    final mergedEnv = policy != null
+        ? sanitizeSubprocessEnv(Platform.environment, policy, extraEnv: env)
+        : (Map<String, String>.from(Platform.environment)
+          ..putIfAbsent('PYTHONIOENCODING', () => 'utf-8')
+          ..addAll(env ?? const <String, String>{}));
 
     final (exe, args, runInShell) = _resolveCommand(command, shell);
     final proc = await Process.start(
@@ -247,6 +597,18 @@ class ProcessManager {
     );
     Win32ProcessJobGuard.instance.attachPid(proc.pid);
 
+    if (initialStdin != null && initialStdin.isNotEmpty) {
+      try {
+        proc.stdin.add(utf8.encode(initialStdin));
+        await proc.stdin.flush();
+      } catch (_) {}
+    }
+    if (closeStdinImmediately) {
+      try {
+        await proc.stdin.close();
+      } catch (_) {}
+    }
+
     final id = _randomId();
     final mp = ManagedProcess(
       processId: id,
@@ -256,16 +618,32 @@ class ProcessManager {
       pid: proc.pid,
       startedAt: DateTime.now(),
     );
-    _procs[id] = mp;
+    if (trackInRegistry) _procs[id] = mp;
 
-    // Coalesce stdout and stderr separately into 50ms batches and split on newline
-    // boundaries whenever possible so multi-byte UTF-8/GBK characters are never
-    // sliced across chunks and stdout/stderr never interleave mid-line.
+    // Decode line-by-line so mixed UTF-8 (Python/Node/git) and GBK (Windows
+    // native commands) within the same 50ms flush window never corrupt each other.
+    void decodeAndAppendRaw(Uint8List raw, {required bool isStderr}) {
+      if (raw.isEmpty) return;
+      final sb = StringBuffer();
+      var start = 0;
+      for (var i = 0; i < raw.length; i++) {
+        if (raw[i] == 10) {
+          sb.write(decodeBytesSmart(raw.sublist(start, i + 1)));
+          start = i + 1;
+        }
+      }
+      if (start < raw.length) {
+        sb.write(decodeBytesSmart(raw.sublist(start)));
+      }
+      mp.appendChunk(sb.toString(), isStderr: isStderr);
+    }
+
     StreamSubscription<List<int>> listenPipe(
       Stream<List<int>> stream,
       Completer<void> doneCompleter,
-      void Function(void Function()) registerFinalFlush,
-    ) {
+      void Function(void Function()) registerFinalFlush, {
+      required bool isStderr,
+    }) {
       final pending = BytesBuilder(copy: false);
       Timer? flushTimer;
 
@@ -275,7 +653,7 @@ class ProcessManager {
         if (pending.isEmpty) return;
         final raw = pending.takeBytes();
         if (forceAll || raw.length >= 65536) {
-          mp.appendChunk(decodeBytesSmart(raw));
+          decodeAndAppendRaw(raw, isStderr: isStderr);
           return;
         }
         var lastNl = -1;
@@ -286,13 +664,13 @@ class ProcessManager {
           }
         }
         if (lastNl >= 0) {
-          mp.appendChunk(decodeBytesSmart(raw.sublist(0, lastNl + 1)));
+          decodeAndAppendRaw(raw.sublist(0, lastNl + 1), isStderr: isStderr);
           if (lastNl + 1 < raw.length) {
             pending.add(raw.sublist(lastNl + 1));
           }
         } else {
           // No newline yet (e.g. interactive prompt); flush cleanly as complete chunk
-          mp.appendChunk(decodeBytesSmart(raw));
+          decodeAndAppendRaw(raw, isStderr: isStderr);
         }
       }
 
@@ -325,8 +703,18 @@ class ProcessManager {
     final outDone = Completer<void>();
     final errDone = Completer<void>();
     final finalFlushes = <void Function()>[];
-    final outSub = listenPipe(proc.stdout, outDone, finalFlushes.add);
-    final errSub = listenPipe(proc.stderr, errDone, finalFlushes.add);
+    final outSub = listenPipe(
+      proc.stdout,
+      outDone,
+      finalFlushes.add,
+      isStderr: false,
+    );
+    final errSub = listenPipe(
+      proc.stderr,
+      errDone,
+      finalFlushes.add,
+      isStderr: true,
+    );
 
     unawaited(
       proc.exitCode.then((rc) async {
@@ -344,6 +732,7 @@ class ProcessManager {
         if (!mp.exitCompleter.isCompleted) {
           mp.exitCompleter.complete(rc);
         }
+        mp._notifyActivity();
         unawaited(outSub.cancel());
         unawaited(errSub.cancel());
         McpLogger.instance.info(
@@ -372,7 +761,7 @@ class ProcessManager {
     }
   }
 
-  Future<void> killTree(Process proc, {int? pidOverride}) async {
+  static Future<void> killTreeProcess(Process proc, {int? pidOverride}) async {
     final pid = pidOverride ?? proc.pid;
     if (pid <= 0) return;
     if (Platform.isWindows) {
@@ -388,6 +777,9 @@ class ProcessManager {
       proc.kill(ProcessSignal.sigkill);
     }
   }
+
+  Future<void> killTree(Process proc, {int? pidOverride}) =>
+      killTreeProcess(proc, pidOverride: pidOverride);
 
   ManagedProcess? get(String processId) => _procs[processId];
 
@@ -441,15 +833,8 @@ void registerProcessTools(
   ServerConfig config,
   ProcessManager procMgr,
 ) {
-  final hasWritableProfile = config.profiles.any((prof) {
-    if (prof['enabled'] == false) return false;
-    final ro = prof['inherit_permissions'] == false
-        ? prof['read_only'] == true
-        : config.readOnly;
-    return !ro;
-  });
-  if (config.readOnly && !hasWritableProfile) return;
-
+  // Register process tools unconditionally so live hot-reloading of `read_only`
+  // works without restarting; runtime enforcement happens in `tools/list` and `_executeToolAudited`.
   const jsonEncoder = JsonEncoder.withIndent('  ');
 
   Map<String, String>? parseEnvMap(dynamic raw) {
@@ -468,10 +853,19 @@ void registerProcessTools(
     return Directory.current.absolute.path;
   }
 
+  String finalizeCmdOut(String rawOutput, AccessPolicy policy) {
+    var text = rawOutput;
+    if (!policy.allowSecrets && policy.redactSensitiveOutputs) {
+      text = redactSensitiveText(text);
+    }
+    final (output, _) = truncateHeadTail(text, config.maxCmdChars);
+    return output;
+  }
+
   registerTool(
     name: 'run_command',
     description:
-        'Execute a command synchronously with UTF-8/GBK decoding, head+tail truncation, and process-tree timeout kill.',
+        'Execute a command synchronously with per-line UTF-8/GBK decoding, ANSI cleanup, secret redaction, head+tail truncation, and process-tree timeout/cancel kill.',
     annotations: destructiveAnn,
     inputSchema: {
       'type': 'object',
@@ -494,12 +888,18 @@ void registerProcessTools(
         },
         'shell': {
           'type': 'string',
-          'enum': ['auto', 'cmd', 'powershell', 'bash', 'sh'],
+          'enum': ['auto', 'cmd', 'powershell', 'pwsh', 'bash', 'sh'],
           'description': 'Shell to invoke.',
           'default': 'auto',
         },
+        'stdin': {
+          'type': 'string',
+          'description':
+              'Optional text fed to stdin before closing stdin immediately (prevents interactive hangs).',
+        },
         'env': {
           'type': 'object',
+          'additionalProperties': {'type': 'string'},
           'description': 'Extra environment variables.',
         },
       },
@@ -511,12 +911,16 @@ void registerProcessTools(
         return "Error: Command execution is disabled for profile '${policy.profileName}'.";
       }
       final command = (args['command'] ?? '').toString();
+      final guardErr = checkCommandSafety(command, policy);
+      if (guardErr != null) return 'Error: $guardErr';
+
       final rawCwd = args['cwd']?.toString();
       final timeoutSec =
           (int.tryParse('${args['timeout'] ?? config.defaultTimeout}') ??
                   config.defaultTimeout)
               .clamp(1, 600);
       final shell = (args['shell'] ?? 'auto').toString();
+      final stdinText = args['stdin']?.toString();
       final extraEnv = parseEnvMap(args['env']);
 
       final workDir = resolveWorkDir(rawCwd);
@@ -526,12 +930,27 @@ void registerProcessTools(
         return 'Error: cwd is not a directory: $workDir';
       }
 
-      final mp = await procMgr.start(
-        command: command,
-        cwd: workDir,
-        shell: shell,
-        env: extraEnv,
-      );
+      final ManagedProcess mp;
+      try {
+        mp = await procMgr.start(
+          command: command,
+          cwd: workDir,
+          shell: shell,
+          env: extraEnv,
+          policy: policy,
+          closeStdinImmediately: true,
+          initialStdin: stdinText,
+          trackInRegistry: false,
+        );
+      } on ProcessException catch (e) {
+        return 'Error: ${e.message}';
+      }
+
+      var cancelled = false;
+      getCurrentCancelToken()?.onCancel(() {
+        cancelled = true;
+        unawaited(procMgr.killManaged(mp));
+      });
 
       if (mp.isPrivileged) {
         final waitRes = await PrivilegedExecutor.instance.procWait(
@@ -548,13 +967,14 @@ void registerProcessTools(
           mp.endedAt = DateTime.now();
         }
         final outLines = ((waitRes['lines'] as List?) ?? const [])
-            .map((e) => e.toString())
+            .map((e) => stripAnsiAndControlNoise(e.toString()))
             .toList();
-        final rawOutput = outLines.join('\n');
-        final (output, _) = truncateHeadTail(rawOutput, config.maxCmdChars);
-        final status = stillRunning
-            ? 'TIMEOUT after ${timeoutSec}s (process tree killed)'
-            : 'exit_code=$rc';
+        final output = finalizeCmdOut(outLines.join('\n'), policy);
+        final status = cancelled
+            ? 'CANCELLED (process tree killed)'
+            : (stillRunning
+                ? 'TIMEOUT after ${timeoutSec}s (process tree killed)'
+                : 'exit_code=$rc');
         final header = '[$status] cwd=${mp.cwd}';
         return output.isNotEmpty ? '$header\n$output' : '$header\n(no output)';
       }
@@ -571,11 +991,12 @@ void registerProcessTools(
         await Future<void>.delayed(const Duration(milliseconds: 25));
       }
 
-      final rawOutput = mp.lines.join('\n');
-      final (output, _) = truncateHeadTail(rawOutput, config.maxCmdChars);
-      final status = timedOut
-          ? 'TIMEOUT after ${timeoutSec}s (process tree killed)'
-          : 'exit_code=$rc';
+      final output = finalizeCmdOut(mp.lines.join('\n'), policy);
+      final status = cancelled
+          ? 'CANCELLED (process tree killed)'
+          : (timedOut
+              ? 'TIMEOUT after ${timeoutSec}s (process tree killed)'
+              : 'exit_code=$rc');
       final header = '[$status] cwd=$workDir';
       return output.isNotEmpty ? '$header\n$output' : '$header\n(no output)';
     },
@@ -599,12 +1020,13 @@ void registerProcessTools(
         },
         'shell': {
           'type': 'string',
-          'enum': ['auto', 'cmd', 'powershell', 'bash', 'sh'],
+          'enum': ['auto', 'cmd', 'powershell', 'pwsh', 'bash', 'sh'],
           'description': 'Shell to invoke.',
           'default': 'auto',
         },
         'env': {
           'type': 'object',
+          'additionalProperties': {'type': 'string'},
           'description': 'Extra environment variables.',
         },
       },
@@ -616,6 +1038,9 @@ void registerProcessTools(
         return "Error: Background process execution is disabled for profile '${policy.profileName}'.";
       }
       final command = (args['command'] ?? '').toString();
+      final guardErr = checkCommandSafety(command, policy);
+      if (guardErr != null) return 'Error: $guardErr';
+
       final rawCwd = args['cwd']?.toString();
       final shell = (args['shell'] ?? 'auto').toString();
       final extraEnv = parseEnvMap(args['env']);
@@ -627,12 +1052,18 @@ void registerProcessTools(
         return 'Error: cwd is not a directory: $workDir';
       }
 
-      final mp = await procMgr.start(
-        command: command,
-        cwd: workDir,
-        shell: shell,
-        env: extraEnv,
-      );
+      final ManagedProcess mp;
+      try {
+        mp = await procMgr.start(
+          command: command,
+          cwd: workDir,
+          shell: shell,
+          env: extraEnv,
+          policy: policy,
+        );
+      } on ProcessException catch (e) {
+        return 'Error: ${e.message}';
+      }
       return jsonEncoder.convert({
         'process_id': mp.processId,
         'pid': mp.pid,
@@ -647,7 +1078,7 @@ void registerProcessTools(
   registerTool(
     name: 'manage_process',
     description:
-        'List, read output from, send stdin to, or terminate background processes.',
+        'List, incrementally read output from (with from_line cursor & wait_seconds), send stdin to, or terminate background processes.',
     annotations: destructiveAnn,
     inputSchema: {
       'type': 'object',
@@ -665,13 +1096,32 @@ void registerProcessTools(
           'type': 'string',
           'description': "Text to send to stdin (for action='write').",
         },
+        'close_stdin': {
+          'type': 'boolean',
+          'description': "Send EOF by closing stdin after writing (for action='write').",
+          'default': false,
+        },
         'tail_lines': {
           'type': 'integer',
           'description':
-              "Number of recent output lines to return (for action='read').",
+              "Number of recent output lines to return (for action='read' when from_line is omitted).",
           'default': 100,
           'minimum': 1,
           'maximum': 2000,
+        },
+        'from_line': {
+          'type': 'integer',
+          'description':
+              "Optional 0-based incremental line cursor (pass previous next_line to fetch only new output for action='read').",
+          'minimum': 0,
+        },
+        'wait_seconds': {
+          'type': 'integer',
+          'description':
+              "Optional seconds (0-30) to wait for new output or process exit before returning (for action='read').",
+          'default': 0,
+          'minimum': 0,
+          'maximum': 30,
         },
       },
       'required': ['action'],
@@ -699,6 +1149,12 @@ void registerProcessTools(
         final tailLines =
             (int.tryParse('${args['tail_lines'] ?? 100}') ?? 100)
                 .clamp(1, 2000);
+        final fromLine = args['from_line'] != null
+            ? int.tryParse('${args['from_line']}')
+            : null;
+        final waitSec =
+            (int.tryParse('${args['wait_seconds'] ?? 0}') ?? 0).clamp(0, 30);
+
         if (mp.isPrivileged) {
           final r = await PrivilegedExecutor.instance.procManage(
             action: 'read',
@@ -714,45 +1170,80 @@ void registerProcessTools(
             mp.exitCodeValue = int.tryParse('$rc');
           }
           final lines = ((r['lines'] as List?) ?? const [])
-              .map((e) => e.toString())
+              .map((e) => stripAnsiAndControlNoise(e.toString()))
               .join('\n');
-          final (body, _) = truncateHeadTail(lines, config.maxCmdChars);
+          final body = finalizeCmdOut(lines, policy);
           final status = running ? 'running' : 'exited ($rc)';
           return '[${mp.processId} | pid=${mp.pid} | $status]\n${body.isEmpty ? "(no output yet)" : body}';
         }
 
+        if (waitSec > 0 && mp.isRunning) {
+          final targetKnown = fromLine ?? mp.totalLinesEmitted;
+          await mp.waitForNewOutputOrExit(
+            targetKnown,
+            Duration(seconds: waitSec),
+          );
+        }
+
         final all = mp.lines.toList();
-        final start = max(0, all.length - tailLines);
-        final recent = all.sublist(start).join('\n');
-        final (body, _) = truncateHeadTail(recent, config.maxCmdChars);
+        final bufStart = mp.bufferStartIndex;
+        final total = mp.totalLinesEmitted;
+        final List<String> slice;
+        final int returnedFrom;
+        if (fromLine != null) {
+          final clampedFrom = fromLine.clamp(bufStart, total);
+          final localStart = clampedFrom - bufStart;
+          final localEnd = min(all.length, localStart + tailLines);
+          slice = all.sublist(localStart, localEnd);
+          returnedFrom = clampedFrom;
+        } else {
+          final localStart = max(0, all.length - tailLines);
+          slice = all.sublist(localStart);
+          returnedFrom = bufStart + localStart;
+        }
+        final nextLine = returnedFrom + slice.length;
+        final body = finalizeCmdOut(slice.join('\n'), policy);
         final status =
             mp.isRunning ? 'running' : 'exited (${mp.exitCodeValue})';
-        return '[${mp.processId} | pid=${mp.pid} | $status]\n${body.isEmpty ? "(no output yet)" : body}';
+        return '[${mp.processId} | pid=${mp.pid} | $status | total_lines=$total | next_line=$nextLine]\n'
+            '${body.isEmpty ? "(no new output)" : body}';
       }
 
       if (action == 'write') {
         final inputText = args['input_text']?.toString();
-        if (inputText == null) {
-          return "Error: 'input_text' is required for action='write'.";
+        final closeStdin = args['close_stdin'] == true;
+        if (inputText == null && !closeStdin) {
+          return "Error: 'input_text' or 'close_stdin=true' is required for action='write'.";
         }
         if (mp.isPrivileged) {
           final r = await PrivilegedExecutor.instance.procManage(
             action: 'write',
             processId: processId,
-            inputText: inputText,
+            inputText: inputText ?? '',
           );
           if (r['ok'] != true) {
             return 'Error: ${r['error'] ?? 'Failed to write to stdin'}';
           }
-          return 'Sent ${inputText.length} chars to process $processId.';
+          return 'Sent ${(inputText ?? '').length} chars to process $processId.';
         }
 
         if (!mp.isRunning) {
           return 'Error: Process $processId already exited (${mp.exitCodeValue}).';
         }
-        mp.proc!.stdin.add(utf8.encode(inputText));
-        await mp.proc!.stdin.flush();
-        return 'Sent ${inputText.length} chars to process $processId.';
+        try {
+          if (inputText != null && inputText.isNotEmpty) {
+            mp.proc!.stdin.add(utf8.encode(inputText));
+            await mp.proc!.stdin.flush();
+          }
+          if (closeStdin) {
+            await mp.proc!.stdin.close();
+          }
+        } catch (e) {
+          return 'Error: Failed writing to stdin of process $processId: $e';
+        }
+        return closeStdin
+            ? 'Sent ${(inputText ?? '').length} chars and closed stdin of process $processId.'
+            : 'Sent ${(inputText ?? '').length} chars to process $processId.';
       }
 
       if (action == 'kill') {

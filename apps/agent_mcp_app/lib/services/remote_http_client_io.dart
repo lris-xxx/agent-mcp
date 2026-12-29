@@ -537,6 +537,64 @@ class RemoteHttpNodeClient {
   Future<Map<String, dynamic>> getClientOnboardingTargets() =>
       _requestJson('GET', '/clients/targets');
 
+  Future<Map<String, dynamic>> getConnectedClients() =>
+      _requestJson('GET', '/clients/connected');
+
+  Future<Map<String, dynamic>> disconnectConnectedClient(
+    String id, {
+    bool revokeTokens = false,
+  }) =>
+      _requestJson(
+        'POST',
+        '/clients/connected/disconnect',
+        jsonBody: {'id': id, 'revoke_tokens': revokeTokens},
+      );
+
+  Future<Map<String, dynamic>> revokeConnectedOAuthClient(String clientId) =>
+      _requestJson(
+        'POST',
+        '/clients/connected/revoke',
+        jsonBody: {'client_id': clientId},
+      );
+
+  Future<Map<String, dynamic>> setConnectedClientBlocked({
+    String? id,
+    String? clientId,
+    String? ip,
+    required bool blocked,
+    String? reason,
+  }) =>
+      _requestJson(
+        'POST',
+        '/clients/connected/block',
+        jsonBody: {
+          if (id != null && id.isNotEmpty) 'id': id,
+          if (clientId != null && clientId.isNotEmpty) 'client_id': clientId,
+          if (ip != null && ip.isNotEmpty) 'ip': ip,
+          'blocked': blocked,
+          if (reason != null && reason.isNotEmpty) 'reason': reason,
+        },
+      );
+
+  Future<Map<String, dynamic>> setConnectedClientReadOnly(
+    String id,
+    bool readOnly,
+  ) =>
+      _requestJson(
+        'POST',
+        '/clients/connected/readonly',
+        jsonBody: {'id': id, 'read_only': readOnly},
+      );
+
+  Future<Map<String, dynamic>> disconnectAllConnectedClients({
+    bool revokeTokens = false,
+  }) =>
+      _requestJson(
+        'POST',
+        '/clients/connected/disconnect-all',
+        jsonBody: {'revoke_tokens': revokeTokens},
+      );
+
   Future<Map<String, dynamic>> applyClientOnboarding({
     required String clientId,
     required String serverKey,

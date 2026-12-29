@@ -137,6 +137,46 @@ String decodeBytesSmart(List<int> data) {
   return utf8.decode(data, allowMalformed: true);
 }
 
+final RegExp _ansiOscRe = RegExp(r'\x1B\][^\x07\x1B]*(?:\x07|\x1B\\)');
+final RegExp _ansiCsiRe = RegExp(r'\x1B\[[0-9;?]*[ -/]*[@-~]');
+final RegExp _ansiSingleRe = RegExp(r'\x1B[@-Z\\-_]');
+
+/// Removes ANSI terminal escape sequences (colors, cursor moves, OSC titles)
+/// and collapses carriage-return progress-bar overwrites (`foo\rbar` -> `bar`)
+/// so command outputs remain clean and token-efficient for LLMs.
+String stripAnsiAndControlNoise(String input) {
+  if (input.isEmpty) return input;
+  var out = input;
+  if (out.contains('\x1B')) {
+    out = out
+        .replaceAll(_ansiOscRe, '')
+        .replaceAll(_ansiCsiRe, '')
+        .replaceAll(_ansiSingleRe, '');
+  }
+  if (out.contains('\r')) {
+    // Normalize CRLF first, then collapse bare CR progress-bar redraws per line
+    out = out.replaceAll('\r\n', '\n');
+    if (out.contains('\r')) {
+      final lines = out.split('\n');
+      for (var i = 0; i < lines.length; i++) {
+        final line = lines[i];
+        if (!line.contains('\r')) continue;
+        final parts = line.split('\r');
+        String kept = '';
+        for (var k = parts.length - 1; k >= 0; k--) {
+          if (parts[k].isNotEmpty) {
+            kept = parts[k];
+            break;
+          }
+        }
+        lines[i] = kept;
+      }
+      out = lines.join('\n');
+    }
+  }
+  return out;
+}
+
 (String, bool) truncateHeadTail(String text, int maxChars) {
   if (text.length <= maxChars) return (text, false);
   final headLen = (maxChars * 0.35).floor();

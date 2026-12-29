@@ -369,6 +369,50 @@ abstract class ConsoleBackend {
   Future<Map<String, dynamic>> getClientOnboardingTargets() async =>
       const {'ok': true, 'targets': <dynamic>[]};
 
+  Future<Map<String, dynamic>> getConnectedClients() async => const {
+        'ok': true,
+        'active_count': 0,
+        'total_count': 0,
+        'blocked_count': 0,
+        'readonly_locked_count': 0,
+        'clients': <dynamic>[],
+        'blocklist': <String, dynamic>{
+          'clients': <dynamic>[],
+          'ips': <dynamic>[],
+        },
+      };
+
+  Future<Map<String, dynamic>> disconnectConnectedClient(
+    String id, {
+    bool revokeTokens = false,
+  }) async =>
+      const {'ok': false, 'error': 'Unsupported'};
+
+  Future<Map<String, dynamic>> revokeConnectedOAuthClient(
+    String clientId,
+  ) async =>
+      const {'ok': false, 'error': 'Unsupported'};
+
+  Future<Map<String, dynamic>> setConnectedClientBlocked({
+    String? id,
+    String? clientId,
+    String? ip,
+    required bool blocked,
+    String? reason,
+  }) async =>
+      const {'ok': false, 'error': 'Unsupported'};
+
+  Future<Map<String, dynamic>> setConnectedClientReadOnly(
+    String id,
+    bool readOnly,
+  ) async =>
+      const {'ok': false, 'error': 'Unsupported'};
+
+  Future<Map<String, dynamic>> disconnectAllConnectedClients({
+    bool revokeTokens = false,
+  }) async =>
+      const {'ok': false, 'error': 'Unsupported'};
+
   Future<Map<String, dynamic>> applyClientOnboarding({
     required String clientId,
     required String serverKey,

@@ -960,6 +960,7 @@ class _IoConsoleBackend extends ConsoleBackend {
       'dashboard_mode': false,
       'tunnels': TunnelManager.instance.getStatuses(profsForStatus),
       'exposures': await ExposureManager.instance.getDashboardSummary(_ctrl.loadCurrentServerConfig()),
+      'connected_clients': ConnectedClientTracker.instance.getSummary(),
       'config': sanitized,
     };
   }
@@ -1581,6 +1582,106 @@ class _IoConsoleBackend extends ConsoleBackend {
           .map((t) => t.toJson())
           .toList(),
     };
+  }
+
+  @override
+  Future<Map<String, dynamic>> getConnectedClients() async {
+    if (isRemoteNodeActive) {
+      return _guardRemote((c) => c.getConnectedClients());
+    }
+    return {
+      'ok': true,
+      ...ConnectedClientTracker.instance.getSnapshot(),
+    };
+  }
+
+  @override
+  Future<Map<String, dynamic>> disconnectConnectedClient(
+    String id, {
+    bool revokeTokens = false,
+  }) async {
+    if (isRemoteNodeActive) {
+      return _guardRemote(
+        (c) => c.disconnectConnectedClient(id, revokeTokens: revokeTokens),
+      );
+    }
+    final res = ConnectedClientTracker.instance.disconnectClient(
+      id,
+      revokeTokens: revokeTokens,
+    );
+    _refreshSignal.value++;
+    return res;
+  }
+
+  @override
+  Future<Map<String, dynamic>> revokeConnectedOAuthClient(
+    String clientId,
+  ) async {
+    if (isRemoteNodeActive) {
+      return _guardRemote((c) => c.revokeConnectedOAuthClient(clientId));
+    }
+    final res = ConnectedClientTracker.instance.revokeOAuthClient(clientId);
+    _refreshSignal.value++;
+    return res;
+  }
+
+  @override
+  Future<Map<String, dynamic>> setConnectedClientBlocked({
+    String? id,
+    String? clientId,
+    String? ip,
+    required bool blocked,
+    String? reason,
+  }) async {
+    if (isRemoteNodeActive) {
+      return _guardRemote(
+        (c) => c.setConnectedClientBlocked(
+          id: id,
+          clientId: clientId,
+          ip: ip,
+          blocked: blocked,
+          reason: reason,
+        ),
+      );
+    }
+    final res = ConnectedClientTracker.instance.setBlocked(
+      id: id,
+      oauthClientId: clientId,
+      ip: ip,
+      blocked: blocked,
+      reason: reason,
+    );
+    _refreshSignal.value++;
+    return res;
+  }
+
+  @override
+  Future<Map<String, dynamic>> setConnectedClientReadOnly(
+    String id,
+    bool readOnly,
+  ) async {
+    if (isRemoteNodeActive) {
+      return _guardRemote((c) => c.setConnectedClientReadOnly(id, readOnly));
+    }
+    final res = ConnectedClientTracker.instance.setClientReadOnly(id, readOnly);
+    _refreshSignal.value++;
+    return res;
+  }
+
+  @override
+  Future<Map<String, dynamic>> disconnectAllConnectedClients({
+    bool revokeTokens = false,
+  }) async {
+    if (isRemoteNodeActive) {
+      return _guardRemote(
+        (c) => c.disconnectAllConnectedClients(revokeTokens: revokeTokens),
+      );
+    }
+    final res = ConnectedClientTracker.instance.disconnectAll(
+      revokeTokens: revokeTokens,
+    );
+    _refreshSignal.value++;
+    return res;
   }
 
   @override

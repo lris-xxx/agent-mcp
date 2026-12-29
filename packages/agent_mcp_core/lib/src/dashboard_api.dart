@@ -11,6 +11,7 @@ import 'package:shelf_static/shelf_static.dart';
 import 'auth.dart';
 import 'autostart.dart';
 import 'client_onboarding.dart';
+import 'client_tracker.dart';
 import 'config.dart';
 import 'exposure_tools.dart';
 import 'logging_utils.dart';
@@ -226,7 +227,13 @@ class DashboardHandler {
   Future<Response> _handleApi(Request req, String apiPath) async {
     if (req.method != 'GET' && req.method != 'HEAD') {
       final rawOrigin = (req.headers['origin'] ?? '').trim();
-      if (rawOrigin.isNotEmpty && rawOrigin != 'null') {
+      if (rawOrigin.isNotEmpty) {
+        if (rawOrigin.toLowerCase() == 'null') {
+          return _json(
+            {'ok': false, 'error': 'Null Origin rejected by Origin guard'},
+            status: 403,
+          );
+        }
         final originUri = Uri.tryParse(rawOrigin);
         final reqHost = (req.headers['x-forwarded-host'] ?? req.headers['host'] ?? '')
             .split(',')
@@ -365,6 +372,7 @@ class DashboardHandler {
         'sub_rev': _fileMtimeMs(SubMcpManager.instance.configFile),
         'tunnels': TunnelManager.instance.getStatuses(ensureProfilesInConfig(saved)),
         'exposures': await ExposureManager.instance.getDashboardSummary(config),
+        'connected_clients': ConnectedClientTracker.instance.getSummary(),
         if (Platform.isAndroid)
           'privilege': PrivilegedExecutor.instance.publicStatus,
         'config': sanitized,
@@ -937,6 +945,111 @@ class DashboardHandler {
         'targets':
             ClientOnboardingManager.detectTargets().map((t) => t.toJson()).toList(),
       });
+    }
+
+    if (apiPath == '/clients/connected' && req.method == 'GET') {
+      return _json({
+        'ok': true,
+        ...ConnectedClientTracker.instance.getSnapshot(),
+      });
+    }
+
+    if (apiPath == '/clients/connected/disconnect' && req.method == 'POST') {
+      try {
+        final body = Map<String, dynamic>.from(
+          (jsonDecode(await readRequestStringWithLimit(req, maxBytes: 16384))
+                  as Map?) ??
+              const {},
+        );
+        final id = (body['id'] ?? '').toString().trim();
+        if (id.isEmpty) {
+          return _json({'ok': false, 'error': '缺少客户端 id'}, status: 400);
+        }
+        return _json(
+          ConnectedClientTracker.instance.disconnectClient(
+            id,
+            revokeTokens: body['revoke_tokens'] == true,
+          ),
+        );
+      } catch (e) {
+        return _json({'ok': false, 'error': '$e'}, status: 400);
+      }
+    }
+
+    if (apiPath == '/clients/connected/revoke' && req.method == 'POST') {
+      try {
+        final body = Map<String, dynamic>.from(
+          (jsonDecode(await readRequestStringWithLimit(req, maxBytes: 16384))
+                  as Map?) ??
+              const {},
+        );
+        final cid = (body['client_id'] ?? body['id'] ?? '').toString().trim();
+        if (cid.isEmpty) {
+          return _json({'ok': false, 'error': '缺少 client_id'}, status: 400);
+        }
+        return _json(ConnectedClientTracker.instance.revokeOAuthClient(cid));
+      } catch (e) {
+        return _json({'ok': false, 'error': '$e'}, status: 400);
+      }
+    }
+
+    if (apiPath == '/clients/connected/block' && req.method == 'POST') {
+      try {
+        final body = Map<String, dynamic>.from(
+          (jsonDecode(await readRequestStringWithLimit(req, maxBytes: 16384))
+                  as Map?) ??
+              const {},
+        );
+        return _json(
+          ConnectedClientTracker.instance.setBlocked(
+            id: body['id']?.toString(),
+            oauthClientId: body['client_id']?.toString(),
+            ip: body['ip']?.toString(),
+            blocked: body['blocked'] != false,
+            reason: body['reason']?.toString(),
+          ),
+        );
+      } catch (e) {
+        return _json({'ok': false, 'error': '$e'}, status: 400);
+      }
+    }
+
+    if (apiPath == '/clients/connected/readonly' && req.method == 'POST') {
+      try {
+        final body = Map<String, dynamic>.from(
+          (jsonDecode(await readRequestStringWithLimit(req, maxBytes: 16384))
+                  as Map?) ??
+              const {},
+        );
+        final id = (body['id'] ?? '').toString().trim();
+        if (id.isEmpty) {
+          return _json({'ok': false, 'error': '缺少客户端 id'}, status: 400);
+        }
+        return _json(
+          ConnectedClientTracker.instance.setClientReadOnly(
+            id,
+            body['read_only'] != false,
+          ),
+        );
+      } catch (e) {
+        return _json({'ok': false, 'error': '$e'}, status: 400);
+      }
+    }
+
+    if (apiPath == '/clients/connected/disconnect-all' && req.method == 'POST') {
+      try {
+        final raw = await readRequestStringWithLimit(req, maxBytes: 16384);
+        final body = raw.trim().isEmpty
+            ? const <String, dynamic>{}
+            : Map<String, dynamic>.from((jsonDecode(raw) as Map?) ?? const {});
+        return _json(
+          ConnectedClientTracker.instance.disconnectAll(
+            revokeTokens: body['revoke_tokens'] == true,
+          ),
+        );
+      } catch (e) {
+        return _json({'ok': false, 'error': '$e'}, status: 400);
+      }
     }
 
     if (apiPath == '/clients/onboard' && req.method == 'POST') {

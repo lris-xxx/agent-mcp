@@ -95,15 +95,34 @@ Future<void> _writeSystemClipboard(String text) async {
   throw StateError('Failed to write to system clipboard on this platform.');
 }
 
-Future<File> _captureDesktopOrAndroidPng({int displayIndex = 0}) async {
+Future<({File file, String mimeType})> _captureDesktopOrAndroidImage({
+  int displayIndex = 0,
+  String format = 'jpeg',
+  int maxWidth = 1600,
+  int quality = 82,
+}) async {
   final outDir = Directory(p.join(StoragePaths.instance.cacheDir.path, 'screenshots'))
     ..createSync(recursive: true);
+  final wantJpeg = format.trim().toLowerCase() == 'jpeg' ||
+      format.trim().toLowerCase() == 'jpg';
+  final ext = (Platform.isWindows && wantJpeg) ? 'jpg' : 'png';
+  final mime = ext == 'jpg' ? 'image/jpeg' : 'image/png';
   final outFile = File(
-    p.join(outDir.path, 'screen_${DateTime.now().millisecondsSinceEpoch}.png'),
+    p.join(outDir.path, 'screen_${DateTime.now().millisecondsSinceEpoch}.$ext'),
   );
 
   if (Platform.isWindows) {
     final escapedPath = outFile.path.replaceAll("'", "''");
+    final clampedQuality = quality.clamp(30, 100);
+    final clampedMaxW = maxWidth < 0 ? 0 : maxWidth;
+    final saveBlock = wantJpeg
+        ? '''
+\$jpegCodec = [System.Drawing.Imaging.ImageCodecInfo]::GetImageEncoders() | Where-Object { \$_.MimeType -eq 'image/jpeg' } | Select-Object -First 1
+\$encParams = New-Object System.Drawing.Imaging.EncoderParameters(1)
+\$encParams.Param[0] = New-Object System.Drawing.Imaging.EncoderParameter([System.Drawing.Imaging.Encoder]::Quality, [int64]$clampedQuality)
+\$outBmp.Save('$escapedPath', \$jpegCodec, \$encParams)
+'''
+        : "\$outBmp.Save('$escapedPath', [System.Drawing.Imaging.ImageFormat]::Png)";
     final psScript = '''
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
@@ -120,7 +139,19 @@ try { [DpiHelper]::SetProcessDPIAware() | Out-Null } catch {}
 \$bmp = New-Object System.Drawing.Bitmap(\$bounds.Width, \$bounds.Height)
 \$g = [System.Drawing.Graphics]::FromImage(\$bmp)
 \$g.CopyFromScreen(\$bounds.Location, [System.Drawing.Point]::Empty, \$bounds.Size)
-\$bmp.Save('$escapedPath', [System.Drawing.Imaging.ImageFormat]::Png)
+\$outBmp = \$bmp
+if ($clampedMaxW -gt 0 -and \$bounds.Width -gt $clampedMaxW) {
+  \$newW = $clampedMaxW
+  \$newH = [Math]::Max(1, [int][Math]::Round(\$bounds.Height * (\$newW / [double]\$bounds.Width)))
+  \$resized = New-Object System.Drawing.Bitmap(\$newW, \$newH)
+  \$rg = [System.Drawing.Graphics]::FromImage(\$resized)
+  \$rg.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
+  \$rg.DrawImage(\$bmp, 0, 0, \$newW, \$newH)
+  \$rg.Dispose()
+  \$outBmp = \$resized
+}
+$saveBlock
+if (-not [Object]::ReferenceEquals(\$outBmp, \$bmp)) { \$outBmp.Dispose() }
 \$g.Dispose()
 \$bmp.Dispose()
 Write-Output "\$(\$bounds.Width)x\$(\$bounds.Height)"
@@ -132,18 +163,18 @@ Write-Output "\$(\$bounds.Width)x\$(\$bounds.Height)"
     if (res.exitCode != 0 || !outFile.existsSync()) {
       throw StateError('Windows screen capture failed: ${res.stderr}');
     }
-    return outFile;
+    return (file: outFile, mimeType: mime);
   }
 
   if (Platform.isMacOS) {
     final res = await Process.run(
       'screencapture',
-      ['-x', '-t', 'png', '-D', '${displayIndex + 1}', outFile.path],
+      ['-x', '-t', wantJpeg ? 'jpg' : 'png', '-D', '${displayIndex + 1}', outFile.path],
     ).timeout(const Duration(seconds: 12));
     if (res.exitCode != 0 || !outFile.existsSync()) {
       throw StateError('macOS screencapture failed (check Screen Recording permission): ${res.stderr}');
     }
-    return outFile;
+    return (file: outFile, mimeType: wantJpeg ? 'image/jpeg' : 'image/png');
   }
 
   if (Platform.isAndroid) {
@@ -160,7 +191,7 @@ Write-Output "\$(\$bounds.Width)x\$(\$bounds.Height)"
         );
         final bytes = await PrivFs.readBytes(tmpRemote);
         outFile.writeAsBytesSync(bytes, flush: true);
-        return outFile;
+        return (file: outFile, mimeType: 'image/png');
       }
     }
     throw StateError('Android screen capture requires Shizuku or Root mode enabled.');
@@ -176,7 +207,9 @@ Write-Output "\$(\$bounds.Width)x\$(\$bounds.Height)"
     try {
       final res = await Process.run(cmd.first, cmd.sublist(1))
           .timeout(const Duration(seconds: 10));
-      if (res.exitCode == 0 && outFile.existsSync()) return outFile;
+      if (res.exitCode == 0 && outFile.existsSync()) {
+        return (file: outFile, mimeType: 'image/png');
+      }
     } catch (_) {}
   }
   throw StateError('Linux screenshot requires grim, gnome-screenshot, scrot, or ImageMagick import.');
@@ -239,7 +272,7 @@ void registerClipboardAndScreenTools(
   registerTool(
     name: 'capture_screen',
     description:
-        'Capture a live PNG screenshot of the host display (or save to a file) and return it directly as a multimodal MCP image.',
+        'Capture a live screenshot of the host display (auto-resized JPEG by default to stay fast & compact over tunnels, or lossless PNG) and return it directly as a multimodal MCP image.',
     annotations: readOnlyAnn,
     inputSchema: {
       'type': 'object',
@@ -249,9 +282,30 @@ void registerClipboardAndScreenTools(
           'description': 'Zero-based monitor index (default 0 = primary monitor).',
           'default': 0,
         },
+        'format': {
+          'type': 'string',
+          'enum': ['jpeg', 'png'],
+          'description': "Image encoding: 'jpeg' (compact, default) or 'png' (lossless).",
+          'default': 'jpeg',
+        },
+        'max_width': {
+          'type': 'integer',
+          'description':
+              'Maximum image width in pixels (scales down proportionally; 0 = native full resolution). Default 1600.',
+          'default': 1600,
+          'minimum': 0,
+          'maximum': 7680,
+        },
+        'quality': {
+          'type': 'integer',
+          'description': 'JPEG quality 30-100 (default 82).',
+          'default': 82,
+          'minimum': 30,
+          'maximum': 100,
+        },
         'save_path': {
           'type': 'string',
-          'description': 'Optional target file path to also save a copy of the PNG.',
+          'description': 'Optional target file path to also save a copy of the image.',
         },
       },
     },
@@ -261,10 +315,21 @@ void registerClipboardAndScreenTools(
         return "Error: Clipboard & screen tools are disabled for profile '${policy.profileName}'.";
       }
       final displayIndex = int.tryParse('${args['display_index'] ?? 0}') ?? 0;
+      final format = (args['format'] ?? 'jpeg').toString().trim().toLowerCase();
+      final maxWidth =
+          (int.tryParse('${args['max_width'] ?? 1600}') ?? 1600).clamp(0, 7680);
+      final quality =
+          (int.tryParse('${args['quality'] ?? 82}') ?? 82).clamp(30, 100);
       final savePathRaw = (args['save_path'] ?? '').toString().trim();
       try {
-        final pngFile = await _captureDesktopOrAndroidPng(displayIndex: displayIndex);
-        final bytes = pngFile.readAsBytesSync();
+        final cap = await _captureDesktopOrAndroidImage(
+          displayIndex: displayIndex,
+          format: format,
+          maxWidth: maxWidth,
+          quality: quality,
+        );
+        final imgFile = cap.file;
+        final bytes = imgFile.readAsBytesSync();
         String? savedTo;
         if (savePathRaw.isNotEmpty) {
           if (policy.readOnly) {
@@ -279,15 +344,15 @@ void registerClipboardAndScreenTools(
           savedTo = dst.path;
         }
         final payload = {
-          'mimeType': 'image/png',
+          'mimeType': cap.mimeType,
           'data': base64Encode(bytes),
           'bytes': bytes.length,
           'display_index': displayIndex,
-          'temp_path': pngFile.path,
+          'temp_path': imgFile.path,
           if (savedTo != null) 'saved_path': savedTo,
         };
         try {
-          if (savedTo == null) pngFile.deleteSync();
+          if (savedTo == null) imgFile.deleteSync();
         } catch (_) {}
         return '$kMcpStructuredImagePrefix${jsonEncode(payload)}';
       } catch (e) {

@@ -661,6 +661,84 @@ class _WebConsoleBackend extends ConsoleBackend {
   }
 
   @override
+  Future<Map<String, dynamic>> getConnectedClients() async {
+    final r = await http.get(_uri('/clients/connected'));
+    return _decodeResp(r);
+  }
+
+  @override
+  Future<Map<String, dynamic>> disconnectConnectedClient(
+    String id, {
+    bool revokeTokens = false,
+  }) async {
+    final r = await http.post(
+      _uri('/clients/connected/disconnect'),
+      headers: const {'content-type': 'application/json'},
+      body: jsonEncode({'id': id, 'revoke_tokens': revokeTokens}),
+    );
+    return _decodeResp(r);
+  }
+
+  @override
+  Future<Map<String, dynamic>> revokeConnectedOAuthClient(
+    String clientId,
+  ) async {
+    final r = await http.post(
+      _uri('/clients/connected/revoke'),
+      headers: const {'content-type': 'application/json'},
+      body: jsonEncode({'client_id': clientId}),
+    );
+    return _decodeResp(r);
+  }
+
+  @override
+  Future<Map<String, dynamic>> setConnectedClientBlocked({
+    String? id,
+    String? clientId,
+    String? ip,
+    required bool blocked,
+    String? reason,
+  }) async {
+    final r = await http.post(
+      _uri('/clients/connected/block'),
+      headers: const {'content-type': 'application/json'},
+      body: jsonEncode({
+        if (id != null && id.isNotEmpty) 'id': id,
+        if (clientId != null && clientId.isNotEmpty) 'client_id': clientId,
+        if (ip != null && ip.isNotEmpty) 'ip': ip,
+        'blocked': blocked,
+        if (reason != null && reason.isNotEmpty) 'reason': reason,
+      }),
+    );
+    return _decodeResp(r);
+  }
+
+  @override
+  Future<Map<String, dynamic>> setConnectedClientReadOnly(
+    String id,
+    bool readOnly,
+  ) async {
+    final r = await http.post(
+      _uri('/clients/connected/readonly'),
+      headers: const {'content-type': 'application/json'},
+      body: jsonEncode({'id': id, 'read_only': readOnly}),
+    );
+    return _decodeResp(r);
+  }
+
+  @override
+  Future<Map<String, dynamic>> disconnectAllConnectedClients({
+    bool revokeTokens = false,
+  }) async {
+    final r = await http.post(
+      _uri('/clients/connected/disconnect-all'),
+      headers: const {'content-type': 'application/json'},
+      body: jsonEncode({'revoke_tokens': revokeTokens}),
+    );
+    return _decodeResp(r);
+  }
+
+  @override
   Future<Map<String, dynamic>> getExposures() async {
     final r = await http.get(_uri('/exposures'));
     return _decodeResp(r);

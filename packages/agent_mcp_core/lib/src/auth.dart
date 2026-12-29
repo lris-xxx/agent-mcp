@@ -7,6 +7,7 @@ import 'dart:typed_data';
 import 'package:crypto/crypto.dart';
 import 'package:shelf/shelf.dart';
 
+import 'client_tracker.dart';
 import 'config.dart';
 import 'logging_utils.dart';
 import 'version.dart';
@@ -596,6 +597,87 @@ class LocalOAuthProvider {
 
   bool validateAccessToken(String token) => resolveTokenClientId(token) != null;
 
+  String? resolveClientName(String clientId) {
+    final c = _clients[clientId];
+    final name = (c?['client_name'] ?? '').toString().trim();
+    return name.isEmpty ? null : name;
+  }
+
+  /// Revokes all active access & refresh tokens belonging to [clientId].
+  /// Returns the total number of revoked token records.
+  int revokeClientTokens(String clientId) {
+    var count = 0;
+    final atKeys = _accessTokens.entries
+        .where((e) => e.value['client_id']?.toString() == clientId)
+        .map((e) => e.key)
+        .toList();
+    for (final k in atKeys) {
+      _accessTokens.remove(k);
+      count++;
+    }
+    final rtKeys = _refreshTokens.entries
+        .where((e) => e.value['client_id']?.toString() == clientId)
+        .map((e) => e.key)
+        .toList();
+    for (final k in rtKeys) {
+      _refreshTokens.remove(k);
+      count++;
+    }
+    final codeKeys = _codes.entries
+        .where((e) => e.value.clientId == clientId)
+        .map((e) => e.key)
+        .toList();
+    for (final k in codeKeys) {
+      _codes.remove(k);
+    }
+    if (count > 0) _saveState();
+    return count;
+  }
+
+  /// Lists all OAuth clients currently holding active tokens (or registered).
+  List<Map<String, dynamic>> listAuthorizedClients() {
+    final now = _nowSec;
+    final atCounts = <String, int>{};
+    final rtCounts = <String, int>{};
+    final profIds = <String, String>{};
+
+    for (final v in _accessTokens.values) {
+      final exp = int.tryParse('${v['expires_at'] ?? 0}') ?? 0;
+      if (exp > 0 && exp < now) continue;
+      final cid = (v['client_id'] ?? '').toString();
+      if (cid.isEmpty) continue;
+      atCounts[cid] = (atCounts[cid] ?? 0) + 1;
+      final pid = (v['profile_id'] ?? '').toString();
+      if (pid.isNotEmpty) profIds.putIfAbsent(cid, () => pid);
+    }
+    for (final v in _refreshTokens.values) {
+      final exp = int.tryParse('${v['expires_at'] ?? 0}') ?? 0;
+      if (exp > 0 && exp < now) continue;
+      final rot = int.tryParse('${v['rotated_at'] ?? 0}') ?? 0;
+      if (rot > 0 && now - rot > 90) continue;
+      final cid = (v['client_id'] ?? '').toString();
+      if (cid.isEmpty) continue;
+      rtCounts[cid] = (rtCounts[cid] ?? 0) + 1;
+      final pid = (v['profile_id'] ?? '').toString();
+      if (pid.isNotEmpty) profIds.putIfAbsent(cid, () => pid);
+    }
+
+    final allCids = <String>{...atCounts.keys, ...rtCounts.keys};
+    return allCids.map((cid) {
+      final c = _clients[cid];
+      return <String, dynamic>{
+        'client_id': cid,
+        'client_name': (c?['client_name'] ?? cid).toString(),
+        'profile_id':
+            profIds[cid] ?? (c?['profile_id'] ?? 'default').toString(),
+        'is_static': c?['is_static'] == true,
+        'issued_at': c?['client_id_issued_at'] ?? 0,
+        'access_tokens': atCounts[cid] ?? 0,
+        'refresh_tokens': rtCounts[cid] ?? 0,
+      };
+    }).toList();
+  }
+
   void _loadState() {
     final f = stateFile;
     if (f == null || !f.existsSync()) return;
@@ -974,7 +1056,45 @@ class LocalOAuthProvider {
         ? <String>['mcp']
         : scopeRaw.split(RegExp(r'\s+'));
 
+    if (clientId.isEmpty || redirectUri.isEmpty) {
+      return _htmlResp(
+        400,
+        '<h3>OAuth 授权请求缺少 client_id 或 redirect_uri 参数。</h3>',
+      );
+    }
+
+    final blockedReason = ConnectedClientTracker.instance.checkBlocked(
+      oauthClientId: clientId,
+      ip: extractClientIp(request),
+    );
+    if (blockedReason != null) {
+      return _htmlResp(
+        403,
+        '<h3>客户端已被本地主机拦截</h3><p>${_esc(blockedReason)}</p>',
+      );
+    }
+
     var client = _clients[clientId];
+    final resolvedProfileId =
+        targetProfileId ?? client?['profile_id']?.toString();
+    final policy = _effectiveRedirectPolicy(resolvedProfileId);
+
+    // Validate endpoint redirect_uri whitelist BEFORE fetching CIMD or saving
+    // unknown dynamic clients so unauthenticated probes cannot pollute disk state.
+    if (!isRedirectUriAllowed(
+      policy.uris,
+      redirectUri,
+      allowAll: policy.allowAll,
+    )) {
+      return _htmlResp(
+        400,
+        '<h3>回调地址 (Redirect URI) 未在允许白名单中</h3>'
+        '<p>客户端 <code>${_esc(clientId)}</code> 请求的回调地址为：<br><code>${_esc(redirectUri)}</code></p>'
+        '<p>当前入口白名单规则为：<br><code>${_esc(policy.uris.isEmpty ? "(空列表)" : policy.uris.join(', '))}</code></p>'
+        '<p>请在 Agent MCP 控制台「服务配置 &rarr; 对应入口编辑 &rarr; 允许的回调地址」中打开「允许所有回调地址」开关，或添加匹配的规则（支持 <code>*</code> 通配符）。</p>',
+      );
+    }
+
     if (client == null &&
         (clientId.startsWith('https://') ||
             clientId.startsWith('http://127.0.0.1:') ||
@@ -990,52 +1110,42 @@ class LocalOAuthProvider {
         );
       }
       if (cimd.client != null) {
+        final cimdUris = ((cimd.client!['redirect_uris'] as List?) ?? const [])
+            .map((e) => e.toString().trim())
+            .where((s) => s.isNotEmpty)
+            .toList();
+        if (!isRedirectUriAllowed(cimdUris, redirectUri, allowAll: false)) {
+          return _htmlResp(
+            400,
+            '<h3>回调地址 (Redirect URI) 与 CIMD 文档不匹配</h3>'
+            '<p>客户端 <code>${_esc(clientId)}</code> 请求的回调地址未包含在其元数据文档中。</p>',
+          );
+        }
+        _enforceDynamicClientCap();
         client = cimd.client;
-        _clients[clientId] = client!;
+        client!['client_id_issued_at'] = _nowSec;
+        _clients[clientId] = client;
         _saveState();
       }
     }
-    if (client == null && clientId.isNotEmpty) {
-      // Auto-accept unknown public/PKCE clients when redirect_uri passes endpoint whitelist
+    if (client == null) {
+      // Auto-accept unknown public/PKCE clients only after endpoint whitelist passed
+      _enforceDynamicClientCap();
       client = {
         'client_id': clientId,
         'client_name': clientId,
-        'redirect_uris': [if (redirectUri.isNotEmpty) redirectUri],
+        'client_id_issued_at': _nowSec,
+        'redirect_uris': [redirectUri],
         'is_dynamic': true,
         if (targetProfileId != null && targetProfileId.isNotEmpty)
           'profile_id': targetProfileId,
       };
       _clients[clientId] = client;
       _saveState();
-    } else if (client != null &&
-        targetProfileId != null &&
+    } else if (targetProfileId != null &&
         targetProfileId.isNotEmpty &&
         (client['profile_id'] ?? '').toString().isEmpty) {
       client['profile_id'] = targetProfileId;
-    }
-
-    if (client == null || redirectUri.isEmpty) {
-      return _htmlResp(
-        400,
-        '<h3>OAuth 授权请求缺少 client_id 或 redirect_uri 参数。</h3>',
-      );
-    }
-
-    final resolvedProfileId =
-        targetProfileId ?? client['profile_id']?.toString();
-    final policy = _effectiveRedirectPolicy(resolvedProfileId);
-    if (!isRedirectUriAllowed(
-      policy.uris,
-      redirectUri,
-      allowAll: policy.allowAll,
-    )) {
-      return _htmlResp(
-        400,
-        '<h3>回调地址 (Redirect URI) 未在允许白名单中</h3>'
-        '<p>客户端 <code>${_esc(clientId)}</code> 请求的回调地址为：<br><code>${_esc(redirectUri)}</code></p>'
-        '<p>当前入口白名单规则为：<br><code>${_esc(policy.uris.isEmpty ? "(空列表)" : policy.uris.join(', '))}</code></p>'
-        '<p>请在 Agent MCP 控制台「服务配置 &rarr; 对应入口编辑 &rarr; 允许的回调地址」中打开「允许所有回调地址」开关，或添加匹配的规则（支持 <code>*</code> 通配符）。</p>',
-      );
     }
 
     final isStaticClient = client['is_static'] == true;
@@ -1270,6 +1380,16 @@ $errorMsg
     }
 
     final grantType = params['grant_type'] ?? '';
+    final blockedTokenReason = ConnectedClientTracker.instance.checkBlocked(
+      oauthClientId: clientId.isNotEmpty ? clientId : null,
+      ip: extractClientIp(request),
+    );
+    if (blockedTokenReason != null) {
+      return _jsonResp(403, {
+        'error': 'access_denied',
+        'error_description': blockedTokenReason,
+      });
+    }
     if (grantType == 'authorization_code') {
       final codeStr = params['code'] ?? '';
       final codeRec = _codes.remove(codeStr);
@@ -1472,7 +1592,13 @@ $errorMsg
   }
 
   Future<Response> _handleRevoke(Request request) async {
-    final form = Uri.splitQueryString(await request.readAsString());
+    final String rawBody;
+    try {
+      rawBody = await readRequestStringWithLimit(request, maxBytes: 16384);
+    } on RequestBodyTooLargeException {
+      return _jsonResp(413, {'error': 'payload_too_large'});
+    }
+    final form = Uri.splitQueryString(rawBody);
     final tok = form['token'] ?? '';
     if (tok.isNotEmpty) {
       _accessTokens.remove(tok);

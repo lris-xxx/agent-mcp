@@ -161,11 +161,27 @@ Map<String, dynamic> normalizeSubEntry(Map<String, dynamic> raw) {
       (raw['expose_mode'] ?? 'gateway').toString().trim().toLowerCase();
   if (exposeMode != 'direct') exposeMode = 'gateway';
 
-  final disabledTools = ((raw['disabled_tools'] as List?) ?? const [])
-      .map((e) => e.toString().trim())
-      .where((s) => s.isNotEmpty)
-      .toSet()
-      .toList();
+  List<String> parseToolFilterList(dynamic raw) {
+    if (raw is String) {
+      return raw
+          .split(RegExp(r'[\r\n,;]+'))
+          .map((e) => e.trim())
+          .where((s) => s.isNotEmpty)
+          .toSet()
+          .toList();
+    }
+    if (raw is List) {
+      return raw
+          .map((e) => e.toString().trim())
+          .where((s) => s.isNotEmpty)
+          .toSet()
+          .toList();
+    }
+    return <String>[];
+  }
+
+  final disabledTools = parseToolFilterList(raw['disabled_tools']);
+  final allowedTools = parseToolFilterList(raw['allowed_tools']);
 
   final timeout =
       (int.tryParse('${raw['timeout'] ?? 30}') ?? 30).clamp(3, 300);
@@ -177,6 +193,7 @@ Map<String, dynamic> normalizeSubEntry(Map<String, dynamic> raw) {
     'enabled': raw['enabled'] == null ? true : raw['enabled'] == true,
     'expose_mode': exposeMode,
     'disabled_tools': disabledTools,
+    if (allowedTools.isNotEmpty) 'allowed_tools': allowedTools,
     'command': command,
     'args': args,
     'cwd': (raw['cwd'] ?? '').toString().trim(),
@@ -184,8 +201,12 @@ Map<String, dynamic> normalizeSubEntry(Map<String, dynamic> raw) {
     'url': url,
     'headers': parseStringMap(raw['headers']),
     'auth_type': authType,
-    if ((raw['auth_token'] ?? '').toString().trim().isNotEmpty)
-      'auth_token': raw['auth_token'].toString().trim(),
+    if (((raw['auth_token'] ?? raw['bearer_token']) ?? '')
+        .toString()
+        .trim()
+        .isNotEmpty)
+      'auth_token':
+          (raw['auth_token'] ?? raw['bearer_token']).toString().trim(),
     if ((raw['api_key'] ?? '').toString().trim().isNotEmpty)
       'api_key': raw['api_key'].toString().trim(),
     if (apiKeyName.isNotEmpty) 'api_key_name': apiKeyName,
@@ -420,15 +441,20 @@ HttpClient _buildConfiguredHttpClient(Map<String, dynamic> entry) {
     (entry['proxy_url'] ?? '').toString().trim(),
   );
   if (proxyRaw.isNotEmpty) {
-    final pUri = Uri.tryParse(
-      proxyRaw.contains('://') ? proxyRaw : 'http://$proxyRaw',
-    );
-    if (pUri != null && pUri.host.isNotEmpty) {
-      final hp = '${pUri.host}:${pUri.hasPort ? pUri.port : 8080}';
-      final directive = pUri.scheme.toLowerCase().startsWith('socks')
-          ? 'SOCKS5 $hp; DIRECT'
-          : 'PROXY $hp; DIRECT';
-      hc.findProxy = (_) => directive;
+    final lowerProxy = proxyRaw.toLowerCase();
+    if (lowerProxy == 'direct' || lowerProxy == 'none') {
+      hc.findProxy = (_) => 'DIRECT';
+    } else {
+      final pUri = Uri.tryParse(
+        proxyRaw.contains('://') ? proxyRaw : 'http://$proxyRaw',
+      );
+      if (pUri != null && pUri.host.isNotEmpty) {
+        final hp = '${pUri.host}:${pUri.hasPort ? pUri.port : 8080}';
+        final directive = pUri.scheme.toLowerCase().startsWith('socks')
+            ? 'SOCKS5 $hp; DIRECT'
+            : 'PROXY $hp; DIRECT';
+        hc.findProxy = (_) => directive;
+      }
     }
   }
   return hc;
@@ -436,6 +462,78 @@ HttpClient _buildConfiguredHttpClient(Map<String, dynamic> entry) {
 
 http.Client _buildPkgHttpClient(Map<String, dynamic> entry) =>
     IOClient(_buildConfiguredHttpClient(entry));
+
+Map<String, dynamic>? _pickJsonRpcMessage(
+  List<Map<String, dynamic>> messages,
+  Object? expectedId,
+) {
+  if (messages.isEmpty) return null;
+  if (expectedId != null) {
+    for (final m in messages) {
+      if (m['id'] == expectedId) return m;
+    }
+  }
+  for (var i = messages.length - 1; i >= 0; i--) {
+    final m = messages[i];
+    if (m.containsKey('result') || m.containsKey('error')) return m;
+  }
+  return messages.last;
+}
+
+Map<String, dynamic>? _parseHttpJsonRpcMessage(
+  http.Response resp,
+  Object? expectedId,
+) {
+  final bodyText = utf8.decode(resp.bodyBytes, allowMalformed: true);
+  final ctype = (resp.headers['content-type'] ?? '').toLowerCase();
+  if (ctype.contains('text/event-stream')) {
+    final messages = <Map<String, dynamic>>[];
+    final normalized = bodyText.replaceAll('\r\n', '\n');
+    for (final block in normalized.split('\n\n')) {
+      final dataLines = <String>[];
+      for (final line in block.split('\n')) {
+        if (line.startsWith('data:')) {
+          var payload = line.substring(5);
+          if (payload.startsWith(' ')) payload = payload.substring(1);
+          dataLines.add(payload);
+        }
+      }
+      if (dataLines.isEmpty) continue;
+      final raw = dataLines.join('\n').trim();
+      if (raw.isEmpty || raw == '[DONE]') continue;
+      try {
+        final decoded = jsonDecode(raw);
+        if (decoded is Map && decoded.containsKey('jsonrpc')) {
+          messages.add(Map<String, dynamic>.from(decoded));
+        } else if (decoded is List) {
+          for (final item in decoded) {
+            if (item is Map && item.containsKey('jsonrpc')) {
+              messages.add(Map<String, dynamic>.from(item));
+            }
+          }
+        }
+      } catch (_) {
+        // Ignore non-JSON SSE keepalives/comments
+      }
+    }
+    return _pickJsonRpcMessage(messages, expectedId);
+  }
+
+  final decoded = jsonDecode(bodyText);
+  if (decoded is Map) {
+    return Map<String, dynamic>.from(decoded);
+  }
+  if (decoded is List) {
+    final messages = <Map<String, dynamic>>[];
+    for (final item in decoded) {
+      if (item is Map) {
+        messages.add(Map<String, dynamic>.from(item));
+      }
+    }
+    return _pickJsonRpcMessage(messages, expectedId);
+  }
+  return null;
+}
 
 Future<Process> _spawnStdioProcess(Map<String, dynamic> entry) async {
   final cmd = interpolateEnvPlaceholders((entry['command'] ?? '').toString());
@@ -1419,7 +1517,7 @@ class _PooledStdioSession {
       await proc.stdin.close();
     } catch (_) {}
     try {
-      proc.kill();
+      await ProcessManager.killTreeProcess(proc);
     } catch (_) {}
     final waiters = _pending.values.toList();
     _pending.clear();
@@ -1554,6 +1652,7 @@ class _PooledHttpSession {
   String? sessionId;
   String? negotiatedProtocolVersion;
   Map<String, dynamic>? initResult;
+  Future<Map<String, dynamic>>? inflightInit;
   int nextId = 1;
   bool _closed = false;
   Timer? _idleTimer;
@@ -2062,7 +2161,7 @@ class _McpClientSession {
       try {
         await proc.stdin.close();
       } catch (_) {}
-      proc.kill();
+      await ProcessManager.killTreeProcess(proc);
     }
   }
 
@@ -2100,6 +2199,7 @@ class _McpClientSession {
         bool isNotification = false,
       }) async {
         // Fast path: skip redundant handshake round-trips on an already-initialized warm session
+        // and coalesce concurrent cold `initialize` calls via `session.inflightInit`.
         if (isPooled && session.isInitialized) {
           if (method == 'initialize') {
             return session.initResult!;
@@ -2108,7 +2208,13 @@ class _McpClientSession {
             return const <String, dynamic>{};
           }
         }
+        if (isPooled &&
+            method == 'initialize' &&
+            session.inflightInit != null) {
+          return session.inflightInit!;
+        }
 
+        Future<Map<String, dynamic>> doHttpSend() async {
         final headers = <String, String>{
           ...baseHeaders,
           if (session.sessionId != null) 'Mcp-Session-Id': session.sessionId!,
@@ -2127,19 +2233,20 @@ class _McpClientSession {
             .post(uri, headers: headers, body: jsonEncode(bodyObj))
             .timeout(effTimeout);
 
-        // Streamable HTTP session-expired recovery: if server invalidated sessionId (404), re-handshake cleanly!
-        if (resp.statusCode == 404 &&
+        // Streamable HTTP session-expired recovery: if server invalidated sessionId (404/400), re-handshake cleanly!
+        if ((resp.statusCode == 404 || resp.statusCode == 400) &&
             session.sessionId != null &&
             method != 'initialize') {
           session.sessionId = null;
           session.initResult = null;
+          final reInitId = session.nextId++;
           final reInitResp = await session.client
               .post(
                 uri,
                 headers: baseHeaders,
                 body: jsonEncode({
                   'jsonrpc': '2.0',
-                  'id': session.nextId++,
+                  'id': reInitId,
                   'method': 'initialize',
                   'params': _mcpInitParams(),
                 }),
@@ -2147,11 +2254,13 @@ class _McpClientSession {
               .timeout(effTimeout);
           final newSid = reInitResp.headers['mcp-session-id'] ??
               reInitResp.headers['Mcp-Session-Id'];
-          if (newSid != null && newSid.isNotEmpty) {
-            session.sessionId = newSid;
+          if (reInitResp.statusCode >= 200 && reInitResp.statusCode < 300) {
+            if (newSid != null && newSid.isNotEmpty) {
+              session.sessionId = newSid;
+            }
             try {
-              final reDecoded = jsonDecode(utf8.decode(reInitResp.bodyBytes));
-              if (reDecoded is Map && reDecoded['result'] is Map) {
+              final reDecoded = _parseHttpJsonRpcMessage(reInitResp, reInitId);
+              if (reDecoded != null && reDecoded['result'] is Map) {
                 final reRes =
                     Map<String, dynamic>.from(reDecoded['result'] as Map);
                 session.initResult = reRes;
@@ -2161,25 +2270,29 @@ class _McpClientSession {
                 }
               }
             } catch (_) {}
-            await session.client
-                .post(
-                  uri,
-                  headers: {
-                    ...baseHeaders,
-                    'Mcp-Session-Id': session.sessionId!,
-                  },
-                  body: jsonEncode({
-                    'jsonrpc': '2.0',
-                    'method': 'notifications/initialized',
-                  }),
-                )
-                .timeout(effTimeout);
+            try {
+              await session.client
+                  .post(
+                    uri,
+                    headers: {
+                      ...baseHeaders,
+                      if (session.sessionId != null)
+                        'Mcp-Session-Id': session.sessionId!,
+                    },
+                    body: jsonEncode({
+                      'jsonrpc': '2.0',
+                      'method': 'notifications/initialized',
+                    }),
+                  )
+                  .timeout(effTimeout);
+            } catch (_) {}
             resp = await session.client
                 .post(
                   uri,
                   headers: {
                     ...baseHeaders,
-                    'Mcp-Session-Id': session.sessionId!,
+                    if (session.sessionId != null)
+                      'Mcp-Session-Id': session.sessionId!,
                     if (session.negotiatedProtocolVersion != null)
                       'MCP-Protocol-Version':
                           session.negotiatedProtocolVersion!,
@@ -2208,25 +2321,7 @@ class _McpClientSession {
           return const <String, dynamic>{};
         }
 
-        final ctype = (resp.headers['content-type'] ?? '').toLowerCase();
-        Map<String, dynamic>? rpcMsg;
-        if (ctype.contains('text/event-stream')) {
-          for (final line
-              in utf8.decode(resp.bodyBytes).split(RegExp(r'\r?\n'))) {
-            if (line.startsWith('data:')) {
-              final dataStr = line.substring(5).trim();
-              if (dataStr.isEmpty) continue;
-              final decoded = jsonDecode(dataStr);
-              if (decoded is Map && decoded.containsKey('jsonrpc')) {
-                rpcMsg = Map<String, dynamic>.from(decoded);
-                if (rpcMsg['id'] != null) break;
-              }
-            }
-          }
-        } else {
-          final decoded = jsonDecode(utf8.decode(resp.bodyBytes));
-          if (decoded is Map) rpcMsg = Map<String, dynamic>.from(decoded);
-        }
+        final rpcMsg = _parseHttpJsonRpcMessage(resp, bodyObj['id']);
 
         if (rpcMsg == null) {
           throw const FormatException('Invalid JSON-RPC response from Sub-MCP.');
@@ -2252,6 +2347,20 @@ class _McpClientSession {
               sv.contains('2026-07-28') ? '2026-07-28' : '2025-11-25';
         }
         return resMap;
+        }
+
+        if (isPooled && method == 'initialize') {
+          final fut = doHttpSend();
+          session.inflightInit = fut;
+          try {
+            return await fut;
+          } finally {
+            if (identical(session.inflightInit, fut)) {
+              session.inflightInit = null;
+            }
+          }
+        }
+        return doHttpSend();
       }
 
       return action(send);
@@ -2606,6 +2715,39 @@ class SubMcpManager {
   final Map<String, Map<String, dynamic>> _cache = {};
   final _WarmStdioSessionPool _stdioPool;
   final _WarmHttpSessionPool _httpPool;
+  String? _cachedEntriesPath;
+  int _cachedEntriesMtimeUs = -1;
+  int _cachedEntriesLength = -1;
+  List<Map<String, dynamic>>? _cachedEntries;
+
+  /// Evaluates whether [toolName] is permitted by [entry]'s `allowed_tools`
+  /// whitelist (if non-empty) and `disabled_tools` blacklist.
+  static bool isToolAllowed(Map<String, dynamic> entry, String toolName) {
+    final disabled = ((entry['disabled_tools'] as List?) ?? const [])
+        .map((e) => e.toString())
+        .toSet();
+    if (disabled.contains(toolName)) return false;
+    final allowed = ((entry['allowed_tools'] as List?) ?? const [])
+        .map((e) => e.toString())
+        .where((s) => s.isNotEmpty)
+        .toSet();
+    if (allowed.isNotEmpty && !allowed.contains(toolName)) return false;
+    return true;
+  }
+
+  static ToolAnnotations _parseUpstreamAnnotations(dynamic raw) {
+    if (raw is! Map) return subCallAnn;
+    final ro = raw['readOnlyHint'] == true;
+    final dest = raw['destructiveHint'] == true;
+    final idem = raw['idempotentHint'] == true;
+    final open = raw['openWorldHint'] != false;
+    return ToolAnnotations(
+      readOnlyHint: ro,
+      destructiveHint: dest,
+      idempotentHint: idem,
+      openWorldHint: open,
+    );
+  }
 
   SubMcpManager([
     this._customConfigFile,
@@ -2629,9 +2771,27 @@ class SubMcpManager {
 
   List<Map<String, dynamic>> loadEntries() {
     StoragePaths.instance.ensureLayout();
-    if (!configFile.existsSync()) return <Map<String, dynamic>>[];
+    final f = configFile;
+    if (!f.existsSync()) {
+      _cachedEntries = null;
+      _cachedEntriesPath = null;
+      _cachedEntriesMtimeUs = -1;
+      _cachedEntriesLength = -1;
+      return <Map<String, dynamic>>[];
+    }
     try {
-      final raw = jsonDecode(configFile.readAsStringSync());
+      final st = f.statSync();
+      final mtimeUs = st.modified.microsecondsSinceEpoch;
+      final len = st.size;
+      if (_cachedEntries != null &&
+          _cachedEntriesPath == f.path &&
+          _cachedEntriesMtimeUs == mtimeUs &&
+          _cachedEntriesLength == len) {
+        return _cachedEntries!
+            .map((m) => Map<String, dynamic>.from(m))
+            .toList();
+      }
+      final raw = jsonDecode(f.readAsStringSync());
       final items = raw is Map
           ? ((raw['servers'] as List?) ?? const [])
           : (raw is List ? raw : const []);
@@ -2643,6 +2803,11 @@ class SubMcpManager {
           } catch (_) {}
         }
       }
+      _cachedEntriesPath = f.path;
+      _cachedEntriesMtimeUs = mtimeUs;
+      _cachedEntriesLength = len;
+      _cachedEntries =
+          out.map((m) => Map<String, dynamic>.from(m)).toList(growable: false);
       return out;
     } catch (_) {
       return <Map<String, dynamic>>[];
@@ -2654,6 +2819,9 @@ class SubMcpManager {
     const encoder = JsonEncoder.withIndent('  ');
     final payload = {'version': 2, 'servers': entries};
     configFile.writeAsStringSync('${encoder.convert(payload)}\n', flush: true);
+    _cachedEntries = null;
+    _cachedEntriesMtimeUs = -1;
+    _cachedEntriesLength = -1;
     if (!Platform.isWindows) {
       try {
         Process.runSync('chmod', ['600', configFile.path]);
@@ -2673,9 +2841,6 @@ class SubMcpManager {
     return entries.map((e) {
       final name = e['name'] as String;
       final c = _cache[name] ?? const <String, dynamic>{};
-      final disabledSet = ((e['disabled_tools'] as List?) ?? const [])
-          .map((t) => t.toString())
-          .toSet();
       final tools = (c['tools'] as List?) ?? const [];
       final resources = (c['resources'] as List?) ?? const [];
       final prompts = (c['prompts'] as List?) ?? const [];
@@ -2696,7 +2861,7 @@ class SubMcpManager {
             'description': t['description'] ?? '',
             'inputSchema': t['inputSchema'] ??
                 const {'type': 'object', 'properties': <String, dynamic>{}},
-            'enabled': !disabledSet.contains(tname),
+            'enabled': isToolAllowed(e, tname),
           };
         }).toList(),
         'resources': resources,
@@ -2851,9 +3016,6 @@ class SubMcpManager {
         unawaited(discoverTools(sname));
         continue;
       }
-      final disabled = ((entry['disabled_tools'] as List?) ?? const [])
-          .map((e) => e.toString())
-          .toSet();
       final subPrefix = sanitizePrefix(sname);
       final serverIconSrc = cached['icon_src']?.toString();
       final fallbackSubIcons = (serverIconSrc != null && serverIconSrc.isNotEmpty)
@@ -2864,7 +3026,7 @@ class SubMcpManager {
       for (final rawTool in cached['tools'] as List) {
         if (rawTool is! Map) continue;
         final tName = (rawTool['name'] ?? '').toString().trim();
-        if (tName.isEmpty || disabled.contains(tName)) continue;
+        if (tName.isEmpty || !isToolAllowed(entry, tName)) continue;
         final fullName = buildSafeMcpToolName(
           globalPrefix: globalPrefix,
           subPrefix: subPrefix,
@@ -2897,7 +3059,7 @@ class SubMcpManager {
             title: rawTitle.isNotEmpty ? '[$sname] $rawTitle' : '[$sname] $tName',
             description: desc.isEmpty ? '[$sname] $tName' : '[$sname] $desc',
             inputSchema: schema,
-            annotations: subCallAnn,
+            annotations: _parseUpstreamAnnotations(rawTool['annotations']),
             icons: toolIcons,
             handler: (args) => callTool(sname, tName, arguments: args),
           ),
@@ -3179,6 +3341,7 @@ class SubMcpManager {
     String toolName, {
     Map<String, dynamic>? arguments,
     int? timeoutSec,
+    int maxResultChars = 60000,
   }) async {
     final entry = getEntry(serverName);
     if (entry == null) {
@@ -3191,11 +3354,8 @@ class SubMcpManager {
     if (entry['enabled'] == false) {
       return "Error: Sub-MCP '$serverName' is currently disabled.";
     }
-    final disabled = ((entry['disabled_tools'] as List?) ?? const [])
-        .map((e) => e.toString())
-        .toSet();
-    if (disabled.contains(toolName)) {
-      return "Error: Tool '$toolName' is disabled on Sub-MCP '$serverName'.";
+    if (!isToolAllowed(entry, toolName)) {
+      return "Error: Tool '$toolName' is disabled or not in allowed_tools on Sub-MCP '$serverName'.";
     }
     try {
       final res = await _McpClientSession(
@@ -3214,6 +3374,12 @@ class SubMcpManager {
         if (hint != null) {
           return '$res\n\n[Hint: expected inputSchema for $serverName/$toolName]\n$hint';
         }
+      }
+      if (!res.startsWith(kMcpStructuredCallResultPrefix) &&
+          maxResultChars > 0 &&
+          res.length > maxResultChars) {
+        final (trimmed, _) = truncateHeadTail(res, maxResultChars);
+        return trimmed;
       }
       return res;
     } catch (e) {
@@ -3368,12 +3534,10 @@ void registerSubMcpTools(
         return "Error: Failed to connect to Sub-MCP '$serverName': ${res['error']}";
       }
 
-      final disabled = ((entry['disabled_tools'] as List?) ?? const [])
-          .map((e) => e.toString())
-          .toSet();
       final tools = ((res['tools'] as List?) ?? const [])
           .whereType<Map>()
-          .where((t) => !disabled.contains((t['name'] ?? '').toString()))
+          .where((t) =>
+              SubMcpManager.isToolAllowed(entry, (t['name'] ?? '').toString()))
           .toList();
       final resources =
           ((res['resources'] as List?) ?? const []).whereType<Map>().toList();
@@ -3499,6 +3663,7 @@ void registerSubMcpTools(
         toolName,
         arguments: callArgs,
         timeoutSec: timeoutSec,
+        maxResultChars: config.maxReadChars,
       );
     },
   );

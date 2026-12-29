@@ -10,7 +10,9 @@ import 'package:path/path.dart' as p;
 
 import 'config.dart';
 import 'encoding_utils.dart';
+import 'logging_utils.dart';
 import 'privileged_exec.dart';
+import 'process_tools.dart';
 import 'tool_types.dart';
 
 class UndoSnapshot {
@@ -218,7 +220,7 @@ class _FsAccessSnapshot {
   }
 
   bool isAllowed(String candidatePath) {
-    final norm = p.normalize(p.absolute(candidatePath));
+    final norm = expandAndResolvePath(candidatePath);
     if (!allowAllRoots) {
       if (roots.isEmpty) return false;
       if (!roots.any((r) => matchesRootWhitelistRule(norm, r))) return false;
@@ -362,16 +364,18 @@ String _globFilesInWorker({
   required String rootPath,
   required String pattern,
   required int maxResults,
+  required String sortBy,
   required List<String> giPatterns,
   required _FsAccessSnapshot access,
 }) {
   final budget = _FsWalkBudget();
-  final matches = <String>[];
+  final matches = <({String path, int mtimeMs})>[];
   final normalizedPat =
       pattern.startsWith('**/') ? pattern.substring(3) : pattern;
+  final collectCap = sortBy == 'mtime' ? max(maxResults * 4, 1000) : maxResults;
 
   void scan(String dirPath) {
-    if (matches.length >= maxResults || budget.exceeded) return;
+    if (matches.length >= collectCap || budget.exceeded) return;
     budget.scannedDirs++;
     List<FileSystemEntity> rawEntries;
     try {
@@ -390,7 +394,7 @@ String _globFilesInWorker({
 
     final subDirs = <String>[];
     for (final it in items) {
-      if (matches.length >= maxResults || budget.exceeded) return;
+      if (matches.length >= collectCap || budget.exceeded) return;
       final relPosix =
           p.relative(it.path, from: rootPath).replaceAll(r'\', '/');
       if (isIgnoredEntry(relPosix, it.name, giPatterns, showHidden: false)) {
@@ -404,13 +408,19 @@ String _globFilesInWorker({
             wildcardMatch(it.name, pattern) ||
             wildcardMatch(it.name, normalizedPat);
         if (matched && access.isAllowed(it.path)) {
-          matches.add(it.path);
-          if (matches.length >= maxResults) return;
+          var mtime = 0;
+          if (sortBy == 'mtime') {
+            try {
+              mtime = File(it.path).lastModifiedSync().millisecondsSinceEpoch;
+            } catch (_) {}
+          }
+          matches.add((path: it.path, mtimeMs: mtime));
+          if (matches.length >= collectCap) return;
         }
       }
     }
     for (final sd in subDirs) {
-      if (matches.length >= maxResults || budget.exceeded) return;
+      if (matches.length >= collectCap || budget.exceeded) return;
       scan(sd);
     }
   }
@@ -422,15 +432,30 @@ String _globFilesInWorker({
     }
     return "No files matched '$pattern' under $rootPath.";
   }
+  if (sortBy == 'mtime') {
+    matches.sort((a, b) => b.mtimeMs.compareTo(a.mtimeMs));
+  }
+  final truncatedByCount = matches.length > maxResults;
+  final shown =
+      matches.take(maxResults).map((e) => e.path).toList(growable: false);
   final suffixParts = <String>[];
-  if (matches.length >= maxResults) {
-    suffixParts.add('[Showing first $maxResults matches]');
+  if (truncatedByCount || matches.length >= maxResults) {
+    suffixParts.add(
+      '[Showing first $maxResults matches${sortBy == 'mtime' ? ' (newest first)' : ''}]',
+    );
   }
   if (budget.stopReason != null) {
     suffixParts.add('[Stopped early: ${budget.stopReason}; narrow path for full scan]');
   }
   final suffix = suffixParts.isEmpty ? '' : '\n${suffixParts.join('\n')}';
-  return '${matches.join('\n')}$suffix';
+  return '${shown.join('\n')}$suffix';
+}
+
+const int _kSearchMaxLineChars = 500;
+
+String _truncateSearchLine(String line) {
+  if (line.length <= _kSearchMaxLineChars) return line;
+  return '${line.substring(0, _kSearchMaxLineChars)}... [line truncated, ${line.length} chars]';
 }
 
 String _searchTextInWorker({
@@ -442,6 +467,8 @@ String _searchTextInWorker({
   required String? globFilter,
   required int contextLines,
   required int maxResults,
+  required bool filesOnly,
+  required int maxOutputChars,
   required List<String> giPatterns,
   required _FsAccessSnapshot access,
 }) {
@@ -458,6 +485,16 @@ String _searchTextInWorker({
   final budget = _FsWalkBudget();
   final hits = <String>[];
   var matchCount = 0;
+  var totalChars = 0;
+  var hitCharCap = false;
+
+  void addHit(String line) {
+    hits.add(line);
+    totalChars += line.length + 1;
+    if (totalChars >= maxOutputChars) {
+      hitCharCap = true;
+    }
+  }
 
   bool scanFile(String fpPath) {
     int fpSize;
@@ -478,19 +515,31 @@ String _searchTextInWorker({
       final line = fileLines[idx - 1];
       if (compiled.hasMatch(line)) {
         matchCount++;
+        if (filesOnly) {
+          addHit(fpPath);
+          if (matchCount >= maxResults || hitCharCap) {
+            hits.add('... [Stopped after $matchCount matching files]');
+            return true;
+          }
+          return false;
+        }
         if (contextLines == 0) {
-          hits.add('$fpPath:$idx:$line');
+          addHit('$fpPath:$idx:${_truncateSearchLine(line)}');
         } else {
           final startC = max(1, idx - contextLines);
           final endC = min(fileLines.length, idx + contextLines);
-          hits.add('--- $fpPath:$idx ---');
+          addHit('--- $fpPath:$idx ---');
           for (var ci = startC; ci <= endC; ci++) {
             final marker = ci == idx ? '>' : ' ';
-            hits.add('$marker $ci: ${fileLines[ci - 1]}');
+            addHit('$marker $ci: ${_truncateSearchLine(fileLines[ci - 1])}');
           }
         }
-        if (matchCount >= maxResults) {
-          hits.add('... [Stopped after $maxResults matches]');
+        if (matchCount >= maxResults || hitCharCap) {
+          hits.add(
+            hitCharCap
+                ? '... [Stopped: character budget ($maxOutputChars) reached]'
+                : '... [Stopped after $maxResults matches]',
+          );
           return true;
         }
       }
@@ -502,7 +551,7 @@ String _searchTextInWorker({
     scanFile(targetPath);
   } else {
     void walk(String dirPath) {
-      if (matchCount >= maxResults || budget.exceeded) return;
+      if (matchCount >= maxResults || hitCharCap || budget.exceeded) return;
       budget.scannedDirs++;
       List<FileSystemEntity> rawEntries;
       try {
@@ -522,7 +571,7 @@ String _searchTextInWorker({
         (a, b) => a.name.toLowerCase().compareTo(b.name.toLowerCase()),
       );
       for (final ch in children) {
-        if (matchCount >= maxResults || budget.exceeded) return;
+        if (matchCount >= maxResults || hitCharCap || budget.exceeded) return;
         final relPosix =
             p.relative(ch.path, from: targetPath).replaceAll(r'\', '/');
         if (isIgnoredEntry(relPosix, ch.name, giPatterns, showHidden: false)) {
@@ -552,7 +601,7 @@ String _searchTextInWorker({
     }
     return "No matches found for '$pattern' in $targetPath.";
   }
-  if (budget.stopReason != null && matchCount < maxResults) {
+  if (budget.stopReason != null && matchCount < maxResults && !hitCharCap) {
     hits.add('... [Stopped early: ${budget.stopReason}; narrow path for full search]');
   }
   return hits.join('\n');
@@ -702,6 +751,230 @@ Map<String, dynamic> _statLargeFileInWorker(String filePath, int totalSize) {
 
 final Map<String, ({String? path, DateTime checkedAt})> _execPathCache = {};
 
+/// Streams a bounded slice of a large (>2MB) text file inside a worker Isolate
+/// with O(limit) memory instead of loading the entire file into RAM.
+Map<String, dynamic> _readLargeFileSliceInWorker({
+  required String filePath,
+  required int totalSize,
+  required int offset,
+  required int limit,
+  required bool tailMode,
+}) {
+  final f = File(filePath);
+  final raf = f.openSync(mode: FileMode.read);
+  try {
+    final sampleLen = min(totalSize, 8192);
+    final sample = raf.readSync(sampleLen);
+    if (isBinaryBytes(sample)) {
+      return {'error': "'$filePath' appears to be a binary file."};
+    }
+
+    if (totalSize == 0) {
+      return {'empty': true};
+    }
+
+    var startPos = 0;
+    if (sample.length >= 3 &&
+        sample[0] == 0xEF &&
+        sample[1] == 0xBB &&
+        sample[2] == 0xBF) {
+      startPos = 3;
+    }
+
+    if (tailMode) {
+      // Read backwards in 64KB chunks until we capture at least `limit` lines
+      // (capped at 4MB of tail bytes to guard against single giant lines).
+      const maxTailBytes = 4 * 1024 * 1024;
+      final wantLines = limit.clamp(1, 2000);
+      var pos = totalSize;
+      var collected = 0;
+      var newlineCount = 0;
+      final chunks = <Uint8List>[];
+      while (pos > startPos && collected < maxTailBytes) {
+        final readLen = min(65536, pos - startPos);
+        pos -= readLen;
+        raf.setPositionSync(pos);
+        final chunk = raf.readSync(readLen);
+        chunks.add(chunk);
+        collected += chunk.length;
+        for (var i = 0; i < chunk.length; i++) {
+          if (chunk[i] == 10) newlineCount++;
+        }
+        if (newlineCount > wantLines + 1) break;
+      }
+      final merged = BytesBuilder(copy: false);
+      for (var i = chunks.length - 1; i >= 0; i--) {
+        merged.add(chunks[i]);
+      }
+      final tailText = decodeBytesSmart(merged.takeBytes());
+      var tailLines = splitLinesNoEol(tailText);
+      // If we started mid-file, drop the partial first line unless we hit BOF
+      if (pos > startPos && tailLines.length > wantLines) {
+        tailLines = tailLines.sublist(tailLines.length - wantLines);
+      } else if (tailLines.length > wantLines) {
+        tailLines = tailLines.sublist(tailLines.length - wantLines);
+      }
+      // Estimate or count exact total lines if <= 64MB
+      int? exactTotal;
+      if (totalSize <= _kStatMaxStreamCountBytes) {
+        raf.setPositionSync(0);
+        final buf = Uint8List(65536);
+        var nl = 0;
+        var lastB = -1;
+        while (true) {
+          final n = raf.readIntoSync(buf);
+          if (n <= 0) break;
+          for (var i = 0; i < n; i++) {
+            if (buf[i] == 10) nl++;
+          }
+          lastB = buf[n - 1];
+        }
+        exactTotal = lastB == 10 ? nl : nl + 1;
+      }
+      final endLineNum = exactTotal ?? tailLines.length;
+      final startLineNum = exactTotal != null
+          ? max(1, exactTotal - tailLines.length + 1)
+          : 1;
+      return {
+        'lines': tailLines,
+        'start_line': startLineNum,
+        'end_line': endLineNum,
+        'total_lines': exactTotal,
+        'tail_only': exactTotal == null,
+      };
+    }
+
+    // Forward streaming slice for lines `safeOffset .. safeEnd`
+    final safeOffset = max(1, offset);
+    final safeLimit = limit.clamp(1, 2000);
+    final safeEnd = safeOffset + safeLimit - 1;
+    raf.setPositionSync(startPos);
+    final buf = Uint8List(65536);
+    final lineBuf = BytesBuilder(copy: false);
+    final selected = <String>[];
+    var curLine = 1;
+    var hasMore = false;
+    var lastByte = -1;
+    var countRemainingTotal = totalSize <= _kStatMaxStreamCountBytes;
+    var totalNewlines = 0;
+
+    void finishLine() {
+      if (curLine >= safeOffset && curLine <= safeEnd) {
+        var rawLine = lineBuf.takeBytes();
+        if (rawLine.isNotEmpty && rawLine.last == 13) {
+          rawLine = Uint8List.sublistView(rawLine, 0, rawLine.length - 1);
+        }
+        selected.add(decodeBytesSmart(rawLine));
+      } else {
+        lineBuf.clear();
+      }
+      curLine++;
+    }
+
+    outer:
+    while (true) {
+      final n = raf.readIntoSync(buf);
+      if (n <= 0) break;
+      lastByte = buf[n - 1];
+      for (var i = 0; i < n; i++) {
+        final b = buf[i];
+        if (b == 10) {
+          totalNewlines++;
+          if (curLine <= safeEnd) {
+            finishLine();
+          } else {
+            hasMore = true;
+            curLine++;
+            if (!countRemainingTotal) break outer;
+          }
+        } else if (curLine >= safeOffset && curLine <= safeEnd) {
+          if (lineBuf.length < 256 * 1024) {
+            lineBuf.addByte(b);
+          }
+        } else if (curLine > safeEnd) {
+          hasMore = true;
+          if (!countRemainingTotal) break outer;
+        }
+      }
+    }
+
+    if (lineBuf.isNotEmpty && curLine >= safeOffset && curLine <= safeEnd) {
+      finishLine();
+    }
+
+    final exactTotal = countRemainingTotal
+        ? (lastByte == 10 ? totalNewlines : totalNewlines + 1)
+        : null;
+    if (selected.isEmpty) {
+      return {
+        'offset_exceeded': true,
+        'total_lines': exactTotal ?? (curLine - 1),
+      };
+    }
+    return {
+      'lines': selected,
+      'start_line': safeOffset,
+      'end_line': safeOffset + selected.length - 1,
+      'total_lines': exactTotal,
+      'has_more': exactTotal != null
+          ? (safeOffset + selected.length - 1) < exactTotal
+          : hasMore,
+    };
+  } finally {
+    raf.closeSync();
+  }
+}
+
+String _expandRegexReplacement(Match match, String template) {
+  if (!template.contains(r'$')) return template;
+  final buf = StringBuffer();
+  for (var i = 0; i < template.length; i++) {
+    final ch = template[i];
+    if (ch == r'$' && i + 1 < template.length) {
+      final next = template[i + 1];
+      if (next == r'$') {
+        buf.write(r'$');
+        i++;
+        continue;
+      }
+      if (next == '{') {
+        final close = template.indexOf('}', i + 2);
+        if (close > i + 2) {
+          final idx = int.tryParse(template.substring(i + 2, close));
+          if (idx != null && idx >= 0 && idx <= match.groupCount) {
+            buf.write(match.group(idx) ?? '');
+            i = close;
+            continue;
+          }
+        }
+      } else {
+        final code = next.codeUnitAt(0);
+        if (code >= 48 && code <= 57) {
+          var end = i + 2;
+          while (end < template.length &&
+              template.codeUnitAt(end) >= 48 &&
+              template.codeUnitAt(end) <= 57) {
+            final cand = int.tryParse(template.substring(i + 1, end + 1));
+            if (cand != null && cand <= match.groupCount) {
+              end++;
+            } else {
+              break;
+            }
+          }
+          final idx = int.tryParse(template.substring(i + 1, end));
+          if (idx != null && idx >= 0 && idx <= match.groupCount) {
+            buf.write(match.group(idx) ?? '');
+            i = end - 1;
+            continue;
+          }
+        }
+      }
+    }
+    buf.write(ch);
+  }
+  return buf.toString();
+}
+
 String? _findExecutableInPath(String cmd) {
   final cached = _execPathCache[cmd];
   if (cached != null &&
@@ -745,7 +1018,9 @@ void registerFileTools(
     required String rawPath,
     int offset = 1,
     int limit = 200,
+    bool tail = false,
   }) async {
+    final policy = getEffectivePolicy(config);
     final targetPath = resolveTarget(rawPath);
     final err = checkAccess(targetPath, config);
     if (err != null) return 'Error: $err';
@@ -753,6 +1028,76 @@ void registerFileTools(
     final st = await PrivFs.stat(targetPath);
     if (!st.isFile) {
       return 'Error: Not a file or does not exist: $targetPath';
+    }
+
+    final isTailMode = tail || offset < 0;
+    final effectiveLimit =
+        (offset < 0 ? offset.abs() : limit).clamp(1, 2000);
+
+    // Stream-slice large files (> 2MB) in a worker Isolate with O(limit) RAM
+    if (st.size > _kStatMaxFullReadBytes &&
+        !await PrivFs.useBridgeForPath(targetPath)) {
+      final slice = await Isolate.run(
+        () => _readLargeFileSliceInWorker(
+          filePath: targetPath,
+          totalSize: st.size,
+          offset: offset,
+          limit: effectiveLimit,
+          tailMode: isTailMode,
+        ),
+      );
+      if (slice['error'] != null) {
+        final msg = slice['error'].toString();
+        if (msg.contains('binary file')) {
+          return 'Error: $msg '
+              'Tip: MCP text tools only read text; to download or transfer binary files via HTTP without token bloat, '
+              'call manage_expose(action="open", target=${jsonEncode(targetPath)}) and fetch its direct_file_url '
+              '(or pass allow_upload=true to upload/replace binary files via HTTP PUT/POST).';
+        }
+        return 'Error: $msg';
+      }
+      if (slice['empty'] == true) {
+        return 'File: $targetPath (empty file, 0 lines)';
+      }
+      if (slice['offset_exceeded'] == true) {
+        return 'Error: offset $offset exceeds total lines (${slice['total_lines']}) in $targetPath.';
+      }
+      final lines = ((slice['lines'] as List?) ?? const [])
+          .map((e) => e.toString())
+          .toList();
+      final startLine = (slice['start_line'] as int?) ?? 1;
+      final endLine = (slice['end_line'] as int?) ?? (startLine + lines.length - 1);
+      final totalLines = slice['total_lines'] as int?;
+      final tailOnly = slice['tail_only'] == true;
+      final hasMore = slice['has_more'] == true;
+      final width = endLine.toString().length;
+      final numbered = <String>[];
+      for (var i = 0; i < lines.length; i++) {
+        final lineNum = startLine + i;
+        final label = tailOnly ? 'tail-${lines.length - i}' : lineNum.toString().padLeft(width);
+        numbered.add('$label | ${lines[i]}');
+      }
+      var joined = numbered.join('\n');
+      if (!policy.allowSecrets && policy.redactSensitiveOutputs) {
+        joined = redactSensitiveText(joined);
+      }
+      final (body, truncated) = truncateHeadTail(joined, config.maxReadChars);
+      final totalLabel = totalLines != null
+          ? 'of $totalLines'
+          : '(large file ${(st.size / 1048576).toStringAsFixed(1)} MB)';
+      final header = tailOnly
+          ? 'File: $targetPath (last ${lines.length} lines, $totalLabel)'
+          : 'File: $targetPath (lines $startLine-$endLine $totalLabel)';
+      final footerBuf = StringBuffer();
+      if (!isTailMode && hasMore) {
+        footerBuf.write(
+          '\n\n[More lines available: call read_file(path=${jsonEncode(targetPath)}, offset=${endLine + 1}, limit=$effectiveLimit)]',
+        );
+      }
+      if (truncated) {
+        footerBuf.write('\n[Output was character-truncated; use a smaller limit.]');
+      }
+      return '$header\n$body$footerBuf';
     }
 
     final DecodedTextFile decoded;
@@ -775,26 +1120,35 @@ void registerFileTools(
     if (total == 0) {
       return 'File: $targetPath (empty file, 0 lines)';
     }
-    if (offset > total) {
-      return 'Error: offset $offset exceeds total lines ($total) in $targetPath.';
-    }
 
-    final safeOffset = max(1, offset);
-    final safeLimit = limit.clamp(1, 2000);
-    final end = min(total, safeOffset + safeLimit - 1);
+    final int safeOffset;
+    final int end;
+    if (isTailMode) {
+      safeOffset = max(1, total - effectiveLimit + 1);
+      end = total;
+    } else {
+      if (offset > total) {
+        return 'Error: offset $offset exceeds total lines ($total) in $targetPath.';
+      }
+      safeOffset = max(1, offset);
+      end = min(total, safeOffset + effectiveLimit - 1);
+    }
     final width = end.toString().length;
     final numbered = <String>[];
     for (var i = safeOffset; i <= end; i++) {
       numbered.add('${i.toString().padLeft(width)} | ${lines[i - 1]}');
     }
-    final (body, truncated) =
-        truncateHeadTail(numbered.join('\n'), config.maxReadChars);
+    var joined = numbered.join('\n');
+    if (!policy.allowSecrets && policy.redactSensitiveOutputs) {
+      joined = redactSensitiveText(joined);
+    }
+    final (body, truncated) = truncateHeadTail(joined, config.maxReadChars);
 
     final header = 'File: $targetPath (lines $safeOffset-$end of $total)';
     final footerBuf = StringBuffer();
     if (end < total) {
       footerBuf.write(
-        '\n\n[More lines available: call read_file(path=${jsonEncode(targetPath)}, offset=${end + 1}, limit=$safeLimit)]',
+        '\n\n[More lines available: call read_file(path=${jsonEncode(targetPath)}, offset=${end + 1}, limit=$effectiveLimit)]',
       );
     }
     if (truncated) {
@@ -872,7 +1226,7 @@ void registerFileTools(
   registerTool(
     name: 'read_file',
     description:
-        'Read a text file with line numbers and range slicing to save context. '
+        'Read a text file with line numbers, streaming range slicing, or tail mode (tail=true or negative offset like -100 to read last 100 lines). '
         'Text files only; for binary/media files (PDF, images, Office, APK, ZIP, audio/video), call manage_expose(action="open", target=path) and HTTP GET direct_file_url.',
     annotations: readOnlyAnn,
     inputSchema: {
@@ -881,9 +1235,9 @@ void registerFileTools(
         'path': {'type': 'string', 'description': 'File path to read.'},
         'offset': {
           'type': 'integer',
-          'description': '1-based starting line number.',
+          'description':
+              '1-based starting line number, or negative value (e.g. -100) to read the last N lines.',
           'default': 1,
-          'minimum': 1,
         },
         'limit': {
           'type': 'integer',
@@ -892,6 +1246,11 @@ void registerFileTools(
           'minimum': 1,
           'maximum': 2000,
         },
+        'tail': {
+          'type': 'boolean',
+          'description': 'When true, read the last `limit` lines of the file.',
+          'default': false,
+        },
       },
       'required': ['path'],
     },
@@ -899,26 +1258,35 @@ void registerFileTools(
       final rawPath = (args['path'] ?? '').toString();
       final offset = int.tryParse('${args['offset'] ?? 1}') ?? 1;
       final limit = int.tryParse('${args['limit'] ?? 200}') ?? 200;
-      return readFileImpl(rawPath: rawPath, offset: offset, limit: limit);
+      final tail = args['tail'] == true;
+      return readFileImpl(
+        rawPath: rawPath,
+        offset: offset,
+        limit: limit,
+        tail: tail,
+      );
     },
   );
 
   registerTool(
     name: 'read_files',
     description:
-        'Batch-read multiple files in a single tool call to reduce round-trips.',
+        'Batch-read multiple files in a single tool call to reduce round-trips. Each item can be a path string or {path, offset, limit, tail}.',
     annotations: readOnlyAnn,
     inputSchema: {
       'type': 'object',
       'properties': {
         'paths': {
           'type': 'array',
-          'items': {'type': 'string'},
-          'description': 'List of file paths to read in one batch (max 20).',
+          'items': {
+            'description':
+                'File path string, or object {"path": "...", "offset": 1, "limit": 150, "tail": false}.',
+          },
+          'description': 'List of file paths or range specs to read in one batch (max 20).',
         },
         'max_lines_per_file': {
           'type': 'integer',
-          'description': 'Max lines per file.',
+          'description': 'Default max lines per file.',
           'default': 150,
           'minimum': 1,
           'maximum': 500,
@@ -936,6 +1304,21 @@ void registerFileTools(
               .clamp(1, 500);
       final readEntries = await Future.wait(
         rawList.map((item) async {
+          if (item is Map) {
+            final pStr = (item['path'] ?? '').toString();
+            final off = int.tryParse('${item['offset'] ?? 1}') ?? 1;
+            final lim =
+                (int.tryParse('${item['limit'] ?? maxLines}') ?? maxLines)
+                    .clamp(1, 1000);
+            final tail = item['tail'] == true;
+            final res = await readFileImpl(
+              rawPath: pStr,
+              offset: off,
+              limit: lim,
+              tail: tail,
+            );
+            return (pStr, res);
+          }
           final pStr = item.toString();
           final res =
               await readFileImpl(rawPath: pStr, offset: 1, limit: maxLines);
@@ -1101,7 +1484,7 @@ void registerFileTools(
   registerTool(
     name: 'glob_files',
     description:
-        'Find files matching a glob pattern while respecting default ignore directories.',
+        'Find files matching a glob pattern while respecting default ignore directories. Supports sorting by name or mtime (newest first).',
     annotations: readOnlyAnn,
     inputSchema: {
       'type': 'object',
@@ -1122,6 +1505,13 @@ void registerFileTools(
           'minimum': 1,
           'maximum': 500,
         },
+        'sort_by': {
+          'type': 'string',
+          'enum': ['name', 'mtime'],
+          'description':
+              "Sort order: 'name' (lexicographical) or 'mtime' (most recently modified first).",
+          'default': 'name',
+        },
       },
       'required': ['pattern'],
     },
@@ -1130,6 +1520,10 @@ void registerFileTools(
       final rawPath = (args['path'] ?? '.').toString();
       final maxResults =
           (int.tryParse('${args['max_results'] ?? 200}') ?? 200).clamp(1, 500);
+      final sortBy =
+          (args['sort_by'] ?? 'name').toString().trim().toLowerCase() == 'mtime'
+              ? 'mtime'
+              : 'name';
 
       final rootPath = resolveTarget(rawPath);
       final err = checkAccess(rootPath, config);
@@ -1146,6 +1540,7 @@ void registerFileTools(
             rootPath: rootPath,
             pattern: pattern,
             maxResults: maxResults,
+            sortBy: sortBy,
             giPatterns: giPatterns,
             access: access,
           ),
@@ -1265,10 +1660,17 @@ void registerFileTools(
           'minimum': 1,
           'maximum': 200,
         },
+        'files_only': {
+          'type': 'boolean',
+          'description':
+              'Return only matching file paths without line content (saves tokens).',
+          'default': false,
+        },
       },
       'required': ['pattern'],
     },
     handler: (args) async {
+      final policy = getEffectivePolicy(config);
       final pattern = (args['pattern'] ?? '').toString();
       final rawPath = (args['path'] ?? '.').toString();
       final globFilter = args['glob']?.toString();
@@ -1278,6 +1680,7 @@ void registerFileTools(
           (int.tryParse('${args['context_lines'] ?? 0}') ?? 0).clamp(0, 5);
       final maxResults =
           (int.tryParse('${args['max_results'] ?? 50}') ?? 50).clamp(1, 200);
+      final filesOnly = args['files_only'] == true;
 
       final targetPath = resolveTarget(rawPath);
       final err = checkAccess(targetPath, config);
@@ -1287,23 +1690,38 @@ void registerFileTools(
         return 'Error: Path does not exist: $targetPath';
       }
 
-      // Fast path via ripgrep on desktop/sandbox (enabled even when allowSecrets=false
-      // by passing explicit secret-file exclusions AND post-filtering every path via _FsAccessSnapshot).
+      String finalizeSearchOut(String out) {
+        if (!policy.allowSecrets && policy.redactSensitiveOutputs) {
+          return redactSensitiveText(out);
+        }
+        return out;
+      }
+
+      // Streaming fast path via ripgrep on desktop/sandbox:
+      // - Bounds global matches & output chars strictly (killing `rg` immediately on cap)
+      // - Kills `rg` cleanly on timeout or MCP notifications/cancelled
+      // - Enforces secret exclusions AND symlink-resolving `_FsAccessSnapshot` post-filter
       final rgBin = _findExecutableInPath('rg');
       if (rgBin != null && !await PrivFs.useBridgeForPath(targetPath)) {
         final access = _FsAccessSnapshot.capture(config);
         final rgArgs = <String>[
-          '--with-filename',
-          '--null',
-          '--line-number',
-          '--no-heading',
+          if (filesOnly)
+            '--files-with-matches'
+          else ...[
+            '--with-filename',
+            '--null',
+            '--line-number',
+            '--no-heading',
+            if (contextLines > 0) ...['-C', '$contextLines'],
+            '--max-count',
+            '$maxResults',
+          ],
           '--color',
           'never',
           '--max-filesize',
           '8M',
           if (!caseSensitive) '--ignore-case',
           if (!useRegex) '--fixed-strings',
-          if (contextLines > 0) ...['-C', '$contextLines'],
           if (globFilter != null && globFilter.isNotEmpty) ...[
             '--glob',
             globFilter,
@@ -1312,60 +1730,152 @@ void registerFileTools(
             for (final pat in secretFilenamePatterns) ...['--glob', '!$pat'],
             for (final dir in secretDirParts) ...['--glob', '!**/$dir/**'],
           ],
-          '--max-count',
-          '$maxResults',
           '--',
           pattern,
           targetPath,
         ];
+        Process? rgProc;
+        Timer? killTimer;
         try {
-          final res = await Process.run(
-            rgBin,
-            rgArgs,
-            stdoutEncoding: null,
-            stderrEncoding: null,
-          ).timeout(const Duration(seconds: 20));
-          final rawOut = decodeBytesSmart(res.stdout as List<int>);
-          if (res.exitCode == 1 || rawOut.trim().isEmpty) {
-            return "No matches found for '$pattern' in $targetPath.";
+          rgProc = await Process.start(rgBin, rgArgs);
+          Win32ProcessJobGuard.instance.attachPid(rgProc.pid);
+          try {
+            await rgProc.stdin.close();
+          } catch (_) {}
+
+          var killedByCap = false;
+          var killedByTimeout = false;
+          var killedByCancel = false;
+          void terminateRg() {
+            try {
+              rgProc?.kill(ProcessSignal.sigkill);
+            } catch (_) {}
           }
-          if (res.exitCode == 0) {
-            final filteredLines = <String>[];
-            final cap = maxResults * (1 + 2 * contextLines);
-            var truncated = false;
-            for (final rawLine in rawOut.split(RegExp(r'\r?\n'))) {
-              if (rawLine.isEmpty) continue;
-              if (rawLine == '--') {
-                if (filteredLines.isNotEmpty && filteredLines.last != '--') {
-                  filteredLines.add('--');
-                }
-                continue;
+
+          getCurrentCancelToken()?.onCancel(() {
+            killedByCancel = true;
+            terminateRg();
+          });
+          killTimer = Timer(const Duration(seconds: 20), () {
+            killedByTimeout = true;
+            terminateRg();
+          });
+
+          // Drain stderr asynchronously so rg never blocks on a full stderr pipe
+          final errBuf = StringBuffer();
+          final errSub = rgProc.stderr
+              .transform(const Utf8Decoder(allowMalformed: true))
+              .listen(
+            (chunk) {
+              if (errBuf.length < 1024) errBuf.write(chunk);
+            },
+            onError: (_) {},
+          );
+
+          final filteredLines = <String>[];
+          final seenFiles = <String>{};
+          var matchCount = 0;
+          var totalChars = 0;
+          final capLines = filesOnly
+              ? maxResults
+              : maxResults * (1 + 2 * contextLines);
+          var truncatedReason = '';
+
+          final lineStream = rgProc.stdout
+              .transform(const Utf8Decoder(allowMalformed: true))
+              .transform(const LineSplitter());
+
+          await for (final rawLine in lineStream) {
+            if (rawLine.isEmpty) continue;
+            if (filesOnly) {
+              final fp = rawLine.trim();
+              if (fp.isEmpty || !access.isAllowed(fp)) continue;
+              if (seenFiles.add(fp)) {
+                filteredLines.add(fp);
+                matchCount++;
+                totalChars += fp.length + 1;
               }
+            } else if (rawLine == '--') {
+              if (filteredLines.isNotEmpty && filteredLines.last != '--') {
+                filteredLines.add('--');
+                totalChars += 3;
+              }
+            } else {
               final nulIdx = rawLine.indexOf('\x00');
+              String formatted;
+              var isMatchLine = true;
               if (nulIdx > 0) {
                 final fp = rawLine.substring(0, nulIdx);
                 if (!access.isAllowed(fp)) continue;
                 final rest = rawLine.substring(nulIdx + 1);
                 final sepIdx = rest.indexOf(RegExp(r'[:\-]'));
                 final sep = (sepIdx >= 0 && rest[sepIdx] == '-') ? '-' : ':';
-                filteredLines.add('$fp$sep$rest');
+                isMatchLine = sep == ':';
+                final linePart = sepIdx >= 0
+                    ? '${rest.substring(0, sepIdx + 1)}${_truncateSearchLine(rest.substring(sepIdx + 1))}'
+                    : _truncateSearchLine(rest);
+                formatted = '$fp$sep$linePart';
               } else {
-                filteredLines.add(rawLine);
+                formatted = _truncateSearchLine(rawLine);
               }
-              if (filteredLines.length >= cap) {
-                truncated = true;
-                break;
-              }
+              filteredLines.add(formatted);
+              totalChars += formatted.length + 1;
+              if (isMatchLine) matchCount++;
             }
-            if (filteredLines.isEmpty) {
-              return "No matches found for '$pattern' in $targetPath.";
+
+            if (matchCount >= maxResults ||
+                filteredLines.length >= capLines ||
+                totalChars >= config.maxReadChars) {
+              killedByCap = true;
+              truncatedReason = totalChars >= config.maxReadChars
+                  ? 'character budget (${config.maxReadChars}) reached'
+                  : 'stopped after $maxResults match(es)';
+              terminateRg();
+              break;
             }
-            if (truncated) {
-              return '${filteredLines.join('\n')}\n... [Truncated output; refine query or glob]';
-            }
-            return filteredLines.join('\n');
           }
-        } catch (_) {}
+
+          final exitCode = await rgProc.exitCode
+              .timeout(const Duration(seconds: 2), onTimeout: () => -1);
+          await errSub.cancel();
+          killTimer.cancel();
+
+          if (killedByCancel) {
+            return 'Error: Search cancelled by client.';
+          }
+          if (filteredLines.isNotEmpty &&
+              (exitCode == 0 ||
+                  exitCode == 2 ||
+                  killedByCap ||
+                  killedByTimeout)) {
+            final footer = <String>[];
+            if (killedByCap) {
+              footer.add('... [Truncated: $truncatedReason; refine query or glob]');
+            } else if (killedByTimeout) {
+              footer.add('... [Stopped after 20s timeout; narrow target path]');
+            }
+            final joined = footer.isEmpty
+                ? filteredLines.join('\n')
+                : '${filteredLines.join('\n')}\n${footer.join('\n')}';
+            return finalizeSearchOut(joined);
+          }
+          if (exitCode == 1 || (exitCode == 0 && filteredLines.isEmpty)) {
+            return "No matches found for '$pattern' in $targetPath.";
+          }
+          if (killedByTimeout) {
+            return "No matches found for '$pattern' before 20s timeout. Narrow target path.";
+          }
+          // If rg reported an explicit regex parse error, surface it directly
+          final errText = errBuf.toString().trim();
+          if (useRegex && errText.contains('regex parse error')) {
+            return "Error: Invalid regex '$pattern': $errText";
+          }
+        } catch (_) {
+          killTimer?.cancel();
+          try {
+            rgProc?.kill(ProcessSignal.sigkill);
+          } catch (_) {}
+        }
       }
 
       if (!await PrivFs.useBridgeForPath(targetPath)) {
@@ -1373,7 +1883,7 @@ void registerFileTools(
             ? const <String>[]
             : await loadGitignorePatternsPath(targetPath);
         final access = _FsAccessSnapshot.capture(config);
-        return Isolate.run(
+        final workerOut = await Isolate.run(
           () => _searchTextInWorker(
             targetPath: targetPath,
             targetIsFile: st.isFile,
@@ -1383,10 +1893,13 @@ void registerFileTools(
             globFilter: globFilter,
             contextLines: contextLines,
             maxResults: maxResults,
+            filesOnly: filesOnly,
+            maxOutputChars: config.maxReadChars,
             giPatterns: giPatterns,
             access: access,
           ),
         );
+        return finalizeSearchOut(workerOut);
       }
 
       final RegExp compiled;
@@ -1492,15 +2005,8 @@ void registerFileTools(
     },
   );
 
-  // Check if any profile allows writing before registering write tools
-  final hasWritableProfile = config.profiles.any((prof) {
-    if (prof['enabled'] == false) return false;
-    final ro = prof['inherit_permissions'] == false
-        ? prof['read_only'] == true
-        : config.readOnly;
-    return !ro;
-  });
-  if (config.readOnly && !hasWritableProfile) return;
+  // Register write tools unconditionally so live hot-reloading of `read_only`
+  // works without restarting; runtime enforcement happens in `tools/list` and `_executeToolAudited`.
 
   registerTool(
     name: 'create_file',
@@ -1569,8 +2075,26 @@ void registerFileTools(
         'edits': {
           'type': 'array',
           'description':
-              "List of edit objects: [{'old_str': '...', 'new_str': '...', 'replace_all': False}]. Applied atomically.",
-          'items': {'type': 'object'},
+              "List of atomic edit objects. Each object requires 'old_str' and 'new_str', with optional 'replace_all' (default false).",
+          'items': {
+            'type': 'object',
+            'properties': {
+              'old_str': {
+                'type': 'string',
+                'description': 'Exact existing text to locate in the file.',
+              },
+              'new_str': {
+                'type': 'string',
+                'description': 'Replacement text.',
+              },
+              'replace_all': {
+                'type': 'boolean',
+                'description': 'Replace every occurrence of old_str.',
+                'default': false,
+              },
+            },
+            'required': ['old_str', 'new_str'],
+          },
         },
         'dry_run': {
           'type': 'boolean',
@@ -1617,6 +2141,9 @@ void registerFileTools(
               oldStr.toString().replaceAll('\r\n', '\n').replaceAll('\r', '\n');
           final newNorm =
               newStr.toString().replaceAll('\r\n', '\n').replaceAll('\r', '\n');
+          if (oldNorm.isEmpty) {
+            return "Error: Edit #${idx + 1} 'old_str' cannot be empty.";
+          }
           final count = _countOccurrences(working, oldNorm);
 
           if (count == 0) {
@@ -1659,8 +2186,10 @@ void registerFileTools(
 
         final origNorm =
             dec.text.replaceAll('\r\n', '\n').replaceAll('\r', '\n');
-        final diffPreview =
-            makeUnifiedDiff(origNorm, working, p.basename(targetPath));
+        final (diffPreview, _) = truncateHeadTail(
+          makeUnifiedDiff(origNorm, working, p.basename(targetPath)),
+          config.maxReadChars,
+        );
         if (dryRun) {
           return '[DRY RUN] Diff for $targetPath:\n${diffPreview.isEmpty ? "(no changes)" : diffPreview}';
         }
@@ -1889,26 +2418,30 @@ void registerFileTools(
       }
 
       final changedReports = <String>[];
-      var modifiedFiles = 0;
+      var actualModifiedFiles = 0;
+      var hitMaxFilesCap = false;
       for (final fpPath in candidates) {
-        DecodedTextFile dec;
-        try {
-          dec = await PrivFs.readText(fpPath);
-        } catch (_) {
-          continue;
-        }
-        final origNorm = dec.text.replaceAll('\r\n', '\n');
-        var count = 0;
-        final newText = origNorm.replaceAllMapped(compiled, (_) {
-          count++;
-          return replacement;
-        });
-        if (count > 0) {
-          modifiedFiles++;
-          if (modifiedFiles > maxFiles) {
-            changedReports.add('[Stopped: exceeded max_files=$maxFiles]');
-            break;
+        final rep = await fileMutex.synchronized<String?>(fpPath, () async {
+          DecodedTextFile dec;
+          try {
+            dec = await PrivFs.readText(fpPath);
+          } catch (_) {
+            return null;
           }
+          final origNorm = dec.text.replaceAll('\r\n', '\n');
+          var count = 0;
+          final newText = origNorm.replaceAllMapped(compiled, (m) {
+            count++;
+            return useRegex
+                ? _expandRegexReplacement(m, replacement)
+                : replacement;
+          });
+          if (count <= 0) return null;
+          if (actualModifiedFiles >= maxFiles) {
+            hitMaxFilesCap = true;
+            return null;
+          }
+          actualModifiedFiles++;
           if (!dryRun) {
             await undoStore.savePath(fpPath, 'replace_text($pattern)');
             await PrivFs.writeText(
@@ -1918,11 +2451,16 @@ void registerFileTools(
               newline: dec.newline,
             );
           }
-          changedReports.add('$fpPath: $count replacement(s)');
+          return '$fpPath: $count replacement(s)';
+        });
+        if (rep != null) changedReports.add(rep);
+        if (hitMaxFilesCap) {
+          changedReports.add('[Stopped: exceeded max_files=$maxFiles]');
+          break;
         }
       }
 
-      if (changedReports.isEmpty) {
+      if (actualModifiedFiles == 0) {
         if (scanStopReason != null) {
           return "No occurrences of '$pattern' found before stopping ($scanStopReason). Narrow the target path.";
         }
@@ -1932,7 +2470,7 @@ void registerFileTools(
         changedReports.add('[Stopped file discovery early: $scanStopReason]');
       }
       final prefix = dryRun ? '[DRY RUN] ' : '';
-      return '${prefix}Updated ${changedReports.length} file(s):\n${changedReports.join('\n')}';
+      return '${prefix}Updated $actualModifiedFiles file(s):\n${changedReports.join('\n')}';
     },
   );
 
@@ -1979,13 +2517,15 @@ void registerFileTools(
       }
 
       if (action == 'delete') {
-        if (srcSt.isFile) {
-          await undoStore.savePath(srcPath, 'file_op(delete)');
-          await PrivFs.delete(srcPath);
-          return 'Deleted file: $srcPath (undoable via undo_edit).';
-        }
-        await PrivFs.delete(srcPath, recursive: true);
-        return 'Deleted directory: $srcPath';
+        return fileMutex.synchronized(srcPath, () async {
+          if (srcSt.isFile) {
+            await undoStore.savePath(srcPath, 'file_op(delete)');
+            await PrivFs.delete(srcPath);
+            return 'Deleted file: $srcPath (undoable via undo_edit).';
+          }
+          await PrivFs.delete(srcPath, recursive: true);
+          return 'Deleted directory: $srcPath';
+        });
       }
 
       if (rawDst == null || rawDst.trim().isEmpty) {
@@ -1995,26 +2535,28 @@ void registerFileTools(
       final dstErr = checkAccess(dstPath, config);
       if (dstErr != null) return 'Error: $dstErr';
 
-      final dstSt = await PrivFs.stat(dstPath);
-      if (dstSt.exists && !overwrite) {
-        return 'Error: Destination exists: $dstPath. Set overwrite=True to replace.';
-      }
+      return fileMutex.synchronized(srcPath, () async {
+        final dstSt = await PrivFs.stat(dstPath);
+        if (dstSt.exists && !overwrite) {
+          return 'Error: Destination exists: $dstPath. Set overwrite=True to replace.';
+        }
 
-      if (dstSt.isFile && overwrite) {
-        await undoStore.savePath(dstPath, 'file_op($action, overwrite)');
-      }
+        if (dstSt.isFile && overwrite) {
+          await undoStore.savePath(dstPath, 'file_op($action, overwrite)');
+        }
 
-      if (action == 'move') {
-        await PrivFs.move(srcPath, dstPath, overwrite: overwrite);
-        return 'Moved $srcPath -> $dstPath';
-      }
+        if (action == 'move') {
+          await PrivFs.move(srcPath, dstPath, overwrite: overwrite);
+          return 'Moved $srcPath -> $dstPath';
+        }
 
-      if (action == 'copy') {
-        await PrivFs.copy(srcPath, dstPath, overwrite: overwrite);
-        return 'Copied $srcPath -> $dstPath';
-      }
+        if (action == 'copy') {
+          await PrivFs.copy(srcPath, dstPath, overwrite: overwrite);
+          return 'Copied $srcPath -> $dstPath';
+        }
 
-      return "Error: Unsupported action '$action'.";
+        return "Error: Unsupported action '$action'.";
+      });
     },
   );
 

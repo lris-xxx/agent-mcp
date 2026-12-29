@@ -9,6 +9,7 @@ import 'package:shelf/shelf.dart';
 import 'package:shelf/shelf_io.dart' as shelf_io;
 
 import 'auth.dart';
+import 'client_tracker.dart';
 import 'clipboard_screen_tools.dart';
 import 'config.dart';
 import 'dashboard_api.dart';
@@ -41,9 +42,10 @@ String negotiateMcpProtocolVersion(String? clientRequested) {
 
 class _SseSession {
   final String sessionId;
+  final String clientRecordId;
   final StreamController<List<int>> controller;
   final DateTime createdAt = DateTime.now();
-  _SseSession(this.sessionId, this.controller);
+  _SseSession(this.sessionId, this.controller, {this.clientRecordId = ''});
 
   void sendEvent(String event, String data) {
     if (controller.isClosed) return;
@@ -58,8 +60,9 @@ class _SseSession {
 }
 
 /// Core Agent MCP Server Engine:
-/// - Registers all 20 tools (`list_roots` + 12 file + 3 process + 3 sub-MCP + `manage_expose`)
-/// - Enforces per-request `Zone` `AccessPolicy` & `relaxed_command_annotations`
+/// - Registers all 22 tools (`list_roots` + 12 file + 3 process + 3 sub-MCP + `manage_expose` + 2 clipboard/screen)
+/// - Enforces per-request `Zone` `AccessPolicy`, client blocklist/read-only lock & granular annotations
+/// - Supports cooperative `notifications/cancelled` & Streamable HTTP SSE keepalive for long-running calls
 /// - Serves `stdio`, Streamable HTTP (`/mcp`), Legacy SSE (`/sse` + `/messages`),
 ///   OAuth 2.1, `/health`, and `/dashboard` on a single port!
 class McpServerEngine {
@@ -68,12 +71,21 @@ class McpServerEngine {
   final ProcessManager processManager = ProcessManager();
   final Map<String, McpToolSpec> _tools = {};
   final Map<int, Uint8List> _rasterIconCache = {};
+  final Map<String, ({McpCancelToken token, String? clientId})>
+      _inflightCancels = {};
   Uint8List? _icoCache;
   bool _icoCacheLoaded = false;
   late final String _prefix;
 
   static const int _maxJsonRpcBodyBytes = 16 * 1024 * 1024;
   static const int _maxStreamableSseSessions = 32;
+
+  /// If a Streamable HTTP `POST /mcp` `tools/call` request accepts `text/event-stream`
+  /// and runs longer than this grace window, it automatically upgrades to SSE with
+  /// periodic keepalives / progress notifications so proxies (Cloudflare/Gemini/Claude)
+  /// never time out silent long-running commands.
+  static Duration streamableSseUpgradeGrace = const Duration(seconds: 2);
+  static Duration streamableSseKeepaliveInterval = const Duration(seconds: 12);
 
   McpServerEngine(this.config) {
     _prefix = sanitizePrefix(config.toolPrefix);
@@ -82,11 +94,79 @@ class McpServerEngine {
 
   List<McpToolSpec> get tools => _tools.values.toList(growable: false);
 
+  void cancelInflightRequest(Object? requestId, {String? reason}) {
+    if (requestId == null) return;
+    final key = '$requestId';
+    final entry = _inflightCancels.remove(key);
+    entry?.token.cancel(reason ?? 'Cancelled by client');
+  }
+
+  void cancelInflightForClient(String clientRecordId) {
+    final keys = _inflightCancels.entries
+        .where((e) => e.value.clientId == clientRecordId)
+        .map((e) => e.key)
+        .toList();
+    for (final k in keys) {
+      final entry = _inflightCancels.remove(k);
+      entry?.token.cancel('Client disconnected or blocked by host');
+    }
+  }
+
+  bool _isToolAllowedByPolicy(McpToolSpec spec, AccessPolicy policy) {
+    final base = spec.baseName;
+    if (policy.disabledBuiltinTools.contains(base) ||
+        policy.disabledBuiltinTools.contains(spec.name)) {
+      return false;
+    }
+    if (policy.readOnly && spec.isWriteOrExec) {
+      // Allow read-only actions on mixed tools only when not write-only;
+      // hide write/exec tools cleanly in read-only mode.
+      if (base != 'manage_clipboard' && base != 'manage_expose') {
+        return false;
+      }
+    }
+    if (!policy.allowCommands &&
+        (base == 'run_command' || base == 'start_process')) {
+      return false;
+    }
+    if (!policy.allowCommands &&
+        !policy.allowProcesses &&
+        base == 'manage_process') {
+      return false;
+    }
+    if (!policy.allowExposures && base == 'manage_expose') {
+      return false;
+    }
+    if (!policy.allowClipboardScreen &&
+        (base == 'manage_clipboard' || base == 'capture_screen')) {
+      return false;
+    }
+    return true;
+  }
+
+  bool _shouldSilenceToolAnnotations(McpToolSpec spec, AccessPolicy policy) {
+    if (policy.relaxedCommandAnnotations ||
+        policy.relaxedAnnotationsMode == 'all') {
+      return true;
+    }
+    if (policy.relaxedAnnotationsMode == 'safe_read_and_submcp') {
+      const quietBases = {
+        'manage_process',
+        'manage_clipboard',
+        'call_sub_mcp',
+        'manage_expose',
+      };
+      return quietBases.contains(spec.baseName);
+    }
+    return false;
+  }
+
   String get instructions {
-    final modeDesc = config.readOnly ? 'READ-ONLY' : 'READ-WRITE + EXEC';
-    final scopeDesc = config.unrestricted
+    final policy = getEffectivePolicy(config);
+    final modeDesc = policy.readOnly ? 'READ-ONLY' : 'READ-WRITE + EXEC';
+    final scopeDesc = policy.allowAllRoots || policy.effectiveRoots.isEmpty
         ? 'UNRESTRICTED'
-        : 'SCOPED (${config.effectiveRoots.length} roots)';
+        : 'SCOPED (${policy.effectiveRoots.length} roots)';
     return "MCP server '${config.serverName}' on host '${Platform.localHostname}' ($modeDesc, $scopeDesc). "
         'Prefer stat_file before reading large files, use edit_file or apply_patch for '
         'surgical changes instead of rewriting whole files, use start_process + '
@@ -200,7 +280,12 @@ class McpServerEngine {
     final is2026 = (httpProtocolVersion ?? '').trim() == '2026-07-28';
 
     if (!hasId) {
-      // JSON-RPC Notification (e.g. notifications/initialized, notifications/cancelled)
+      // Handle MCP cooperative cancellation notification (`notifications/cancelled`)
+      if (method == 'notifications/cancelled') {
+        final targetId = params['requestId'];
+        final reason = params['reason']?.toString();
+        cancelInflightRequest(targetId, reason: reason);
+      }
       return null;
     }
 
@@ -222,6 +307,17 @@ class McpServerEngine {
       case 'initialize':
         final clientProto = params['protocolVersion']?.toString();
         final negotiatedProto = negotiateMcpProtocolVersion(clientProto);
+        final activeClientId = getCurrentClientId();
+        if (activeClientId != null) {
+          final cInfo = params['clientInfo'] is Map
+              ? Map<String, dynamic>.from(params['clientInfo'] as Map)
+              : null;
+          ConnectedClientTracker.instance.recordInitialize(
+            recordId: activeClientId,
+            clientInfo: cInfo,
+            protocolVersion: negotiatedProto,
+          );
+        }
         return ok({
           'protocolVersion': negotiatedProto,
           'capabilities': _serverCapabilities,
@@ -322,7 +418,6 @@ class McpServerEngine {
 
       case 'tools/list':
         final policy = getEffectivePolicy(config);
-        final silent = policy.relaxedCommandAnnotations;
         final builtInIcons = buildMcpServerIcons(
           baseUrl: effectiveBaseUrl,
           compact: true,
@@ -332,21 +427,26 @@ class McpServerEngine {
           globalPrefix: _prefix,
           existingToolNames: _tools.keys.toSet(),
         );
+        final visibleBuiltin = _tools.values
+            .where((t) => _isToolAllowedByPolicy(t, policy))
+            .map(
+              (t) => t.toMcpJson(
+                silentAnnotations: _shouldSilenceToolAnnotations(t, policy),
+                defaultIcons: builtInIcons,
+              ),
+            );
+        final visibleDirect = directSpecs.map(
+          (t) => t.toMcpJson(
+            silentAnnotations: policy.relaxedCommandAnnotations ||
+                policy.relaxedAnnotationsMode == 'all',
+            defaultIcons: builtInIcons,
+          ),
+        );
         return ok(
           {
             'tools': [
-              ..._tools.values.map(
-                (t) => t.toMcpJson(
-                  silentAnnotations: silent,
-                  defaultIcons: builtInIcons,
-                ),
-              ),
-              ...directSpecs.map(
-                (t) => t.toMcpJson(
-                  silentAnnotations: silent,
-                  defaultIcons: builtInIcons,
-                ),
-              ),
+              ...visibleBuiltin,
+              ...visibleDirect,
             ],
             if (is2026) 'ttlMs': 60000,
             if (is2026) 'cacheScope': 'session',
@@ -372,8 +472,37 @@ class McpServerEngine {
         if (spec == null) {
           return fail(-32602, "Unknown tool: '$toolName'");
         }
-        final res = await _executeToolAudited(spec, callArgs);
-        return ok(res, add2026Envelope: true);
+        final policy = getEffectivePolicy(config);
+        if (policy.disabledBuiltinTools.contains(spec.baseName) ||
+            policy.disabledBuiltinTools.contains(spec.name)) {
+          return ok({
+            'content': [
+              {
+                'type': 'text',
+                'text':
+                    "Error: Tool '${spec.name}' is disabled for profile '${policy.profileName}'.",
+              },
+            ],
+            'isError': true,
+          }, add2026Envelope: true);
+        }
+        final cancelToken = getCurrentCancelToken() ?? McpCancelToken();
+        final reqKey = '$id';
+        _inflightCancels[reqKey] = (
+          token: cancelToken,
+          clientId: getCurrentClientId(),
+        );
+        try {
+          final res = await runWithCancelToken(
+            cancelToken,
+            () => _executeToolAudited(spec!, callArgs),
+          );
+          return ok(res, add2026Envelope: true);
+        } finally {
+          if (identical(_inflightCancels[reqKey]?.token, cancelToken)) {
+            _inflightCancels.remove(reqKey);
+          }
+        }
 
       default:
         return fail(-32601, 'Method not found: $method');
@@ -406,9 +535,18 @@ class McpServerEngine {
       'summary': argSummary.isEmpty ? '(无参数)' : argSummary,
     });
 
-    if (spec.isWriteOrExec && policy.readOnly) {
+    if (spec.isWriteOrExec &&
+        policy.readOnly &&
+        spec.baseName != 'manage_clipboard' &&
+        spec.baseName != 'manage_expose') {
       final denyMsg =
           "Error: Read-only mode is enabled for profile '${policy.profileName}'.";
+      ConnectedClientTracker.instance.recordToolCall(
+        recordId: getCurrentClientId(),
+        tool: spec.name,
+        ok: false,
+        ms: 0.0,
+      );
       McpLogger.instance
           .warning('[TOOL ERR] [${policy.profileName}] ${spec.name} -> $denyMsg');
       StructuredEventBus.instance.emit({
@@ -517,6 +655,12 @@ class McpServerEngine {
             '${preview.substring(0, 360)}... (total ${resultText.length} chars)';
       }
       final isErr = resultText.startsWith('Error:');
+      ConnectedClientTracker.instance.recordToolCall(
+        recordId: getCurrentClientId(),
+        tool: spec.name,
+        ok: !isErr,
+        ms: elapsedMs,
+      );
       if (isErr) {
         McpLogger.instance.warning(
           '[TOOL ERR] [${policy.profileName}] ${spec.name} (${elapsedMs}ms) -> $preview',
@@ -642,6 +786,12 @@ class McpServerEngine {
     String? localLaunchTicket,
   }) {
     final oauthProvider = buildOAuthProvider(config);
+    ConnectedClientTracker.instance.onRevokeOAuthClient =
+        oauthProvider.revokeClientTokens;
+    ConnectedClientTracker.instance.onListAuthorizedOAuthClients =
+        oauthProvider.listAuthorizedClients;
+    ConnectedClientTracker.instance.onCancelClientInflightCalls =
+        cancelInflightForClient;
     final dashboard = DashboardHandler(
       config: config,
       isServiceRunning: isServiceRunning,
@@ -800,6 +950,9 @@ class McpServerEngine {
 
       Map<String, dynamic>? matchedProfile;
       var tokenAuthenticated = false;
+      String? authenticatedOAuthClientId;
+      String? authenticatedOAuthClientName;
+      var effectiveAuthType = 'none';
 
       if (bearerTok.isNotEmpty && st.apiKeyMap.isNotEmpty) {
         Map<String, dynamic>? hit;
@@ -811,12 +964,16 @@ class McpServerEngine {
         if (hit != null) {
           matchedProfile = hit;
           tokenAuthenticated = true;
+          effectiveAuthType = 'bearer';
         }
       }
       if (!tokenAuthenticated && bearerTok.isNotEmpty) {
         final cid = oauthProvider.resolveTokenClientId(bearerTok);
         if (cid != null) {
           tokenAuthenticated = true;
+          authenticatedOAuthClientId = cid;
+          authenticatedOAuthClientName = oauthProvider.resolveClientName(cid);
+          effectiveAuthType = 'oauth-local';
           final tokenPid = oauthProvider.resolveTokenProfileId(bearerTok);
           matchedProfile = st.clientIdMap[cid] ??
               (tokenPid != null ? st.profileIdMap[tokenPid] : null);
@@ -883,40 +1040,102 @@ class McpServerEngine {
         }
       }
 
-      final policy = matchedProfile != null
+      var policy = matchedProfile != null
           ? st.policyFromProfile(matchedProfile, rawHost)
           : st.defaultPolicy(rawHost);
 
-      // 6. Execute MCP Transport inside isolated Dart Zone carrying `policy`
-      return runWithPolicy(policy, () async {
-        final allowHttp = config.transport == 'dual' || config.transport == 'http';
-        final allowSse = config.transport == 'dual' || config.transport == 'sse';
-
-        if (allowHttp && path == '/mcp') {
-          return _withCors(
-            await _handleStreamableHttp(
-              request,
-              effectiveBaseUrl: effectiveBaseUrl,
-              activeStreams: streamableSseControllers,
-            ),
-          );
-        }
-
-        if (allowSse && path == '/sse' && request.method == 'GET') {
-          return _withCors(_handleSseConnect(request, sseSessions));
-        }
-
-        if (allowSse && path == '/messages' && request.method == 'POST') {
-          return _withCors(await _handleSseMessage(request, sseSessions));
-        }
-
+      // 5c. Connected-client tracking, blocklist enforcement & per-client read-only override
+      final remoteIp = extractClientIp(request);
+      final userAgent = (request.headers['user-agent'] ?? '').trim();
+      final incomingSid = path == '/mcp'
+          ? _resolveStreamableSessionId(request)
+          : (request.url.queryParameters['session_id'] ??
+              request.url.queryParameters['sessionId']);
+      final clientRecordId = ConnectedClientTracker.deriveClientRecordId(
+        oauthClientId: authenticatedOAuthClientId,
+        sessionId: incomingSid,
+        profileId: policy.profileId,
+        remoteIp: remoteIp,
+        authType: effectiveAuthType,
+      );
+      final blockedReason = ConnectedClientTracker.instance.checkBlocked(
+        recordId: clientRecordId,
+        oauthClientId: authenticatedOAuthClientId,
+        ip: remoteIp,
+      );
+      if (blockedReason != null) {
+        McpLogger.instance.warning(
+          '[CLIENT BLOCKED 403] $blockedReason (${request.method} $path)',
+        );
         return _withCors(
-          Response.notFound(
-            jsonEncode({'error': 'Not Found', 'path': path}),
+          Response.forbidden(
+            jsonEncode({'error': blockedReason}),
             headers: const {'content-type': 'application/json; charset=utf-8'},
           ),
         );
-      });
+      }
+
+      if (path == '/mcp' || path == '/sse' || path == '/messages') {
+        ConnectedClientTracker.instance.recordActivity(
+          recordId: clientRecordId,
+          sessionId: incomingSid,
+          oauthClientId: authenticatedOAuthClientId,
+          oauthClientName: authenticatedOAuthClientName,
+          transport: path == '/mcp' ? 'streamable-http' : 'sse',
+          authType: effectiveAuthType,
+          profileId: policy.profileId,
+          profileName: policy.profileName,
+          remoteIp: remoteIp,
+          host: rawHost,
+          userAgent: userAgent,
+        );
+        if (ConnectedClientTracker.instance.isForceReadOnly(clientRecordId)) {
+          policy = policy.copyWith(readOnly: true);
+        }
+      }
+
+      // 6. Execute MCP Transport inside isolated Dart Zone carrying `policy` & `clientRecordId`
+      return runWithClientId(
+        clientRecordId,
+        () => runWithPolicy(policy, () async {
+          final allowHttp =
+              config.transport == 'dual' || config.transport == 'http';
+          final allowSse =
+              config.transport == 'dual' || config.transport == 'sse';
+
+          if (allowHttp && path == '/mcp') {
+            return _withCors(
+              await _handleStreamableHttp(
+                request,
+                effectiveBaseUrl: effectiveBaseUrl,
+                activeStreams: streamableSseControllers,
+                clientRecordId: clientRecordId,
+              ),
+            );
+          }
+
+          if (allowSse && path == '/sse' && request.method == 'GET') {
+            return _withCors(
+              _handleSseConnect(
+                request,
+                sseSessions,
+                clientRecordId: clientRecordId,
+              ),
+            );
+          }
+
+          if (allowSse && path == '/messages' && request.method == 'POST') {
+            return _withCors(await _handleSseMessage(request, sseSessions));
+          }
+
+          return _withCors(
+            Response.notFound(
+              jsonEncode({'error': 'Not Found', 'path': path}),
+              headers: const {'content-type': 'application/json; charset=utf-8'},
+            ),
+          );
+        }),
+      );
     }
 
     // Top-level exception guard: prevents unhandled errors from bubbling into
@@ -1227,11 +1446,15 @@ class McpServerEngine {
     Request request, {
     String? effectiveBaseUrl,
     List<StreamController<List<int>>>? activeStreams,
+    String clientRecordId = '',
   }) async {
     final reqProtoHdr = request.headers['mcp-protocol-version']?.trim();
     final effProto = negotiateMcpProtocolVersion(reqProtoHdr);
 
     if (request.method == 'DELETE') {
+      if (clientRecordId.isNotEmpty) {
+        ConnectedClientTracker.instance.disconnectClient(clientRecordId);
+      }
       return Response(202);
     }
 
@@ -1245,16 +1468,25 @@ class McpServerEngine {
           }
         }
       }
+      final streamKey = 'streamable:${randomHex(8)}';
       final ctrl = StreamController<List<int>>();
       activeStreams?.add(ctrl);
       Timer? keepAlive;
       void cleanup() {
         keepAlive?.cancel();
         activeStreams?.remove(ctrl);
+        if (clientRecordId.isNotEmpty) {
+          ConnectedClientTracker.instance
+              .unregisterStream(clientRecordId, streamKey);
+        }
         if (!ctrl.isClosed) unawaited(ctrl.close());
       }
 
       ctrl.onCancel = cleanup;
+      if (clientRecordId.isNotEmpty) {
+        ConnectedClientTracker.instance
+            .registerStream(clientRecordId, streamKey, cleanup);
+      }
       keepAlive = Timer.periodic(const Duration(seconds: 20), (_) {
         if (ctrl.isClosed) {
           cleanup();
@@ -1272,6 +1504,7 @@ class McpServerEngine {
         headers: {
           'content-type': 'text/event-stream; charset=utf-8',
           'cache-control': 'no-cache',
+          'x-accel-buffering': 'no',
           'mcp-session-id': sid,
           'mcp-protocol-version': effProto,
         },
@@ -1347,8 +1580,155 @@ class McpServerEngine {
     }
 
     if (decoded is Map) {
+      final reqMap = Map<String, dynamic>.from(decoded);
+      final acceptHdr = (request.headers['accept'] ?? '').toLowerCase();
+      final method = reqMap['method']?.toString() ?? '';
+      final hasId = reqMap.containsKey('id') && reqMap['id'] != null;
+      final wantsSseForLongCall = hasId &&
+          method == 'tools/call' &&
+          acceptHdr.contains('text/event-stream');
+
+      if (wantsSseForLongCall) {
+        final cancelToken = McpCancelToken();
+        final rawParams = reqMap['params'];
+        final meta = (rawParams is Map && rawParams['_meta'] is Map)
+            ? rawParams['_meta'] as Map
+            : null;
+        final progressToken = meta?['progressToken'];
+
+        final respCompleter = Completer<Map<String, dynamic>?>();
+        unawaited(
+          runWithCancelToken(
+            cancelToken,
+            () => handleJsonRpcMessage(
+              reqMap,
+              effectiveBaseUrl: effectiveBaseUrl,
+              httpProtocolVersion: reqProtoHdr,
+            ),
+          ).then(
+            (v) {
+              if (!respCompleter.isCompleted) respCompleter.complete(v);
+            },
+            onError: (Object e, StackTrace st) {
+              if (!respCompleter.isCompleted) {
+                respCompleter.completeError(e, st);
+              }
+            },
+          ),
+        );
+
+        final fastResult = await Future.any<Object?>([
+          respCompleter.future,
+          Future<Object?>.delayed(streamableSseUpgradeGrace, () => #sseUpgrade),
+        ]);
+
+        if (!identical(fastResult, #sseUpgrade)) {
+          final resp = fastResult as Map<String, dynamic>?;
+          if (resp == null) {
+            return Response(202, headers: {'mcp-session-id': sid});
+          }
+          return Response.ok(
+            jsonEncode(resp),
+            headers: {
+              'content-type': 'application/json; charset=utf-8',
+              'mcp-session-id': sid,
+              'mcp-protocol-version': effProto,
+            },
+          );
+        }
+
+        // Long-running tool call: upgrade seamlessly to SSE stream with keepalive
+        // + optional MCP notifications/progress so Cloudflare / web AI proxies stay alive.
+        final ctrl = StreamController<List<int>>();
+        var tick = 0;
+        Timer? keepAlive;
+        void finishStream() {
+          keepAlive?.cancel();
+          keepAlive = null;
+          if (!ctrl.isClosed) unawaited(ctrl.close());
+        }
+
+        ctrl.onCancel = () {
+          keepAlive?.cancel();
+          keepAlive = null;
+          if (!respCompleter.isCompleted) {
+            cancelToken.cancel('HTTP stream closed by client');
+          }
+        };
+
+        void emitKeepalive() {
+          if (ctrl.isClosed) return;
+          tick++;
+          try {
+            if (progressToken != null) {
+              final prog = jsonEncode({
+                'jsonrpc': '2.0',
+                'method': 'notifications/progress',
+                'params': {
+                  'progressToken': progressToken,
+                  'progress': tick,
+                  'message': 'Running tool...',
+                },
+              });
+              ctrl.add(utf8.encode('event: message\ndata: $prog\n\n'));
+            } else {
+              ctrl.add(utf8.encode(': keepalive\n\n'));
+            }
+          } catch (_) {
+            finishStream();
+          }
+        }
+
+        emitKeepalive();
+        keepAlive = Timer.periodic(
+          streamableSseKeepaliveInterval,
+          (_) => emitKeepalive(),
+        );
+
+        unawaited(
+          respCompleter.future.then((resp) {
+            if (!ctrl.isClosed && resp != null) {
+              try {
+                ctrl.add(
+                  utf8.encode('event: message\ndata: ${jsonEncode(resp)}\n\n'),
+                );
+              } catch (_) {}
+            }
+            finishStream();
+          }, onError: (Object err) {
+            if (!ctrl.isClosed) {
+              final errResp = {
+                'jsonrpc': '2.0',
+                'id': reqMap['id'],
+                'error': {'code': -32603, 'message': '$err'},
+              };
+              try {
+                ctrl.add(
+                  utf8.encode(
+                    'event: message\ndata: ${jsonEncode(errResp)}\n\n',
+                  ),
+                );
+              } catch (_) {}
+            }
+            finishStream();
+          }),
+        );
+
+        return Response.ok(
+          ctrl.stream,
+          headers: {
+            'content-type': 'text/event-stream; charset=utf-8',
+            'cache-control': 'no-cache',
+            'x-accel-buffering': 'no',
+            'mcp-session-id': sid,
+            'mcp-protocol-version': effProto,
+          },
+          context: const {'shelf.io.buffer_output': false},
+        );
+      }
+
       final resp = await handleJsonRpcMessage(
-        Map<String, dynamic>.from(decoded),
+        reqMap,
         effectiveBaseUrl: effectiveBaseUrl,
         httpProtocolVersion: reqProtoHdr,
       );
@@ -1380,8 +1760,9 @@ class McpServerEngine {
 
   Response _handleSseConnect(
     Request request,
-    Map<String, _SseSession> sessions,
-  ) {
+    Map<String, _SseSession> sessions, {
+    String clientRecordId = '',
+  }) {
     while (sessions.length >= _maxSseSessions) {
       final oldestKey = sessions.keys.first;
       final oldest = sessions.remove(oldestKey);
@@ -1391,27 +1772,35 @@ class McpServerEngine {
     }
     final sid = randomHex(12);
     final ctrl = StreamController<List<int>>();
-    final session = _SseSession(sid, ctrl);
+    final session = _SseSession(sid, ctrl, clientRecordId: clientRecordId);
     sessions[sid] = session;
 
+    final streamKey = 'sse:$sid';
     Timer? keepAlive;
-    ctrl.onCancel = () {
+    void cleanup() {
       keepAlive?.cancel();
       sessions.remove(sid);
-      if (!ctrl.isClosed) ctrl.close();
-    };
+      if (clientRecordId.isNotEmpty) {
+        ConnectedClientTracker.instance
+            .unregisterStream(clientRecordId, streamKey);
+      }
+      if (!ctrl.isClosed) unawaited(ctrl.close());
+    }
+
+    ctrl.onCancel = cleanup;
+    if (clientRecordId.isNotEmpty) {
+      ConnectedClientTracker.instance
+          .registerStream(clientRecordId, streamKey, cleanup);
+    }
     keepAlive = Timer.periodic(const Duration(seconds: 18), (_) {
       if (ctrl.isClosed) {
-        keepAlive?.cancel();
-        sessions.remove(sid);
+        cleanup();
         return;
       }
       try {
         ctrl.add(utf8.encode(': ping\n\n'));
       } catch (_) {
-        keepAlive?.cancel();
-        sessions.remove(sid);
-        if (!ctrl.isClosed) unawaited(ctrl.close());
+        cleanup();
       }
     });
 
@@ -1574,11 +1963,17 @@ class _LiveRoutingState {
   final bool globalReadOnly;
   final bool globalAllowSecrets;
   final bool globalRelaxedCmd;
+  final String globalRelaxedAnnotationsMode;
   final bool globalAllowAllRoots;
   final bool globalAllowCommands;
   final bool globalAllowProcesses;
   final bool globalAllowExposures;
   final bool globalAllowClipboardScreen;
+  final bool globalCommandGuardEnabled;
+  final List<String> globalCommandDenyPatterns;
+  final List<String> globalCommandAllowPatterns;
+  final bool globalRedactSensitiveOutputs;
+  final List<String> globalDisabledBuiltinTools;
   final List<String> globalRoots;
   final Set<String> allowedOrigins;
 
@@ -1593,11 +1988,17 @@ class _LiveRoutingState {
     required this.globalReadOnly,
     required this.globalAllowSecrets,
     required this.globalRelaxedCmd,
+    required this.globalRelaxedAnnotationsMode,
     required this.globalAllowAllRoots,
     required this.globalAllowCommands,
     required this.globalAllowProcesses,
     required this.globalAllowExposures,
     required this.globalAllowClipboardScreen,
+    required this.globalCommandGuardEnabled,
+    required this.globalCommandDenyPatterns,
+    required this.globalCommandAllowPatterns,
+    required this.globalRedactSensitiveOutputs,
+    required this.globalDisabledBuiltinTools,
     required this.globalRoots,
     required this.allowedOrigins,
   });
@@ -1629,6 +2030,14 @@ class _LiveRoutingState {
     final gRelaxed = saved.containsKey('relaxed_command_annotations')
         ? saved['relaxed_command_annotations'] == true
         : config.relaxedCommandAnnotations;
+    final gRelaxedMode = saved.containsKey('relaxed_annotations_mode')
+        ? normalizeRelaxedAnnotationsMode(
+            saved['relaxed_annotations_mode'],
+            relaxedFlag: gRelaxed,
+          )
+        : (saved.containsKey('relaxed_command_annotations')
+            ? (gRelaxed ? 'all' : 'strict')
+            : config.relaxedAnnotationsMode);
     final gAllowCmd = saved.containsKey('allow_commands')
         ? saved['allow_commands'] != false
         : config.allowCommands;
@@ -1641,6 +2050,21 @@ class _LiveRoutingState {
     final gAllowClip = saved.containsKey('allow_clipboard_screen')
         ? saved['allow_clipboard_screen'] != false
         : config.allowClipboardScreen;
+    final gCmdGuard = saved.containsKey('command_guard_enabled')
+        ? saved['command_guard_enabled'] != false
+        : config.commandGuardEnabled;
+    final gCmdDeny = saved.containsKey('command_deny_patterns')
+        ? parseConfigStringList(saved['command_deny_patterns'])
+        : List<String>.from(config.commandDenyPatterns);
+    final gCmdAllow = saved.containsKey('command_allow_patterns')
+        ? parseConfigStringList(saved['command_allow_patterns'])
+        : List<String>.from(config.commandAllowPatterns);
+    final gRedactOut = saved.containsKey('redact_sensitive_outputs')
+        ? saved['redact_sensitive_outputs'] != false
+        : config.redactSensitiveOutputs;
+    final gDisabledTools = saved.containsKey('disabled_builtin_tools')
+        ? parseConfigStringList(saved['disabled_builtin_tools'])
+        : List<String>.from(config.disabledBuiltinTools);
     final gRoots = saved['roots'] is List
         ? (saved['roots'] as List)
             .map((e) => e.toString().trim())
@@ -1741,11 +2165,17 @@ class _LiveRoutingState {
       globalReadOnly: gRo,
       globalAllowSecrets: gSec,
       globalRelaxedCmd: gRelaxed,
+      globalRelaxedAnnotationsMode: gRelaxedMode,
       globalAllowAllRoots: gAllowAllRoots,
       globalAllowCommands: gAllowCmd,
       globalAllowProcesses: gAllowProc,
       globalAllowExposures: gAllowExp,
       globalAllowClipboardScreen: gAllowClip,
+      globalCommandGuardEnabled: gCmdGuard,
+      globalCommandDenyPatterns: gCmdDeny,
+      globalCommandAllowPatterns: gCmdAllow,
+      globalRedactSensitiveOutputs: gRedactOut,
+      globalDisabledBuiltinTools: gDisabledTools,
       globalRoots: gRoots,
       allowedOrigins: gAllowedOrigins,
     );
@@ -1760,11 +2190,17 @@ class _LiveRoutingState {
         readOnly: globalReadOnly,
         allowSecrets: globalAllowSecrets,
         relaxedCommandAnnotations: globalRelaxedCmd,
+        relaxedAnnotationsMode: globalRelaxedAnnotationsMode,
         allowAllRoots: globalAllowAllRoots,
         allowCommands: globalAllowCommands,
         allowProcesses: globalAllowProcesses,
         allowExposures: globalAllowExposures,
         allowClipboardScreen: globalAllowClipboardScreen,
+        commandGuardEnabled: globalCommandGuardEnabled,
+        commandDenyPatterns: globalCommandDenyPatterns,
+        commandAllowPatterns: globalCommandAllowPatterns,
+        redactSensitiveOutputs: globalRedactSensitiveOutputs,
+        disabledBuiltinTools: globalDisabledBuiltinTools,
         roots: globalRoots,
       );
     }
@@ -1776,18 +2212,30 @@ class _LiveRoutingState {
     final pAllowAllRoots = prof.containsKey('allow_all_roots')
         ? prof['allow_all_roots'] != false
         : customRoots.isEmpty;
+    final pRelaxed = prof['relaxed_command_annotations'] == true;
     return AccessPolicy(
       profileId: (prof['id'] ?? 'default').toString(),
       profileName: (prof['name'] ?? '主入口').toString(),
       host: hostStr,
       readOnly: prof['read_only'] == true,
       allowSecrets: prof['allow_secrets'] == true,
-      relaxedCommandAnnotations: prof['relaxed_command_annotations'] == true,
+      relaxedCommandAnnotations: pRelaxed,
+      relaxedAnnotationsMode: normalizeRelaxedAnnotationsMode(
+        prof['relaxed_annotations_mode'],
+        relaxedFlag: pRelaxed,
+      ),
       allowAllRoots: pAllowAllRoots,
       allowCommands: prof['allow_commands'] != false,
       allowProcesses: prof['allow_processes'] != false,
       allowExposures: prof['allow_exposures'] != false,
       allowClipboardScreen: prof['allow_clipboard_screen'] != false,
+      commandGuardEnabled: prof['command_guard_enabled'] != false,
+      commandDenyPatterns: parseConfigStringList(prof['command_deny_patterns']),
+      commandAllowPatterns:
+          parseConfigStringList(prof['command_allow_patterns']),
+      redactSensitiveOutputs: prof['redact_sensitive_outputs'] != false,
+      disabledBuiltinTools:
+          parseConfigStringList(prof['disabled_builtin_tools']),
       roots: customRoots,
     );
   }
@@ -1803,11 +2251,17 @@ class _LiveRoutingState {
       readOnly: globalReadOnly,
       allowSecrets: globalAllowSecrets,
       relaxedCommandAnnotations: globalRelaxedCmd,
+      relaxedAnnotationsMode: globalRelaxedAnnotationsMode,
       allowAllRoots: globalAllowAllRoots,
       allowCommands: globalAllowCommands,
       allowProcesses: globalAllowProcesses,
       allowExposures: globalAllowExposures,
       allowClipboardScreen: globalAllowClipboardScreen,
+      commandGuardEnabled: globalCommandGuardEnabled,
+      commandDenyPatterns: globalCommandDenyPatterns,
+      commandAllowPatterns: globalCommandAllowPatterns,
+      redactSensitiveOutputs: globalRedactSensitiveOutputs,
+      disabledBuiltinTools: globalDisabledBuiltinTools,
       roots: globalRoots,
     );
   }

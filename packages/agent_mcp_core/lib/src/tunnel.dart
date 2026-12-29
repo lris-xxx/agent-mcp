@@ -8,6 +8,7 @@ import 'package:archive/archive.dart';
 import 'package:path/path.dart' as p;
 
 import 'config.dart';
+import 'logging_utils.dart';
 import 'playit_tunnel.dart';
 import 'privileged_exec.dart';
 
@@ -235,9 +236,11 @@ class _TunnelProc {
   final String mode;
   final String protocol; // 'auto' | 'http2' | 'quic'
   final ManagedBinaryProcess proc;
+  final DateTime startedAt = DateTime.now();
   String liveUrl = '';
   bool connected = false;
   bool edgeRegistered = false;
+  DateTime? edgeRegisteredAt;
   bool autoSwitchingProtocol = false;
   String error = '';
   bool stopped = false;
@@ -259,6 +262,9 @@ class TunnelManager {
   }
 
   final Map<String, _TunnelProc> _procs = {};
+  final Map<String, Timer> _reconnectTimers = {};
+  final Map<String, int> _reconnectAttempts = {};
+  static const List<int> _kReconnectBackoffSecs = [3, 6, 15, 30];
 
   bool _dlActive = false;
   bool _dlPaused = false;
@@ -629,6 +635,8 @@ class TunnelManager {
         'live_url': tp.liveUrl,
         'connected': tp.connected && running,
         'edge_registered': tp.edgeRegistered && running,
+        'reconnecting': _reconnectTimers.containsKey(e.key),
+        'reconnect_attempt': _reconnectAttempts[e.key] ?? 0,
         'error': tp.error,
         'pid': running ? tp.proc.pid : null,
       };
@@ -766,7 +774,9 @@ class TunnelManager {
         if (line.contains('Registered tunnel connection') ||
             line.contains('Connection registered')) {
           tp.edgeRegistered = true;
+          tp.edgeRegisteredAt ??= DateTime.now();
           tp.connected = true;
+          _reconnectAttempts.remove(pid);
           if (tp.error.isNotEmpty) {
             tp.error = '';
           }
@@ -824,6 +834,44 @@ class TunnelManager {
                 : 'cloudflared 已退出 (code=$rc)';
           }
           _persistState();
+
+          // Watchdog auto-reconnect when cloudflared exits unexpectedly
+          // (e.g. Windows sleep/wake, network change, proxy toggle), unless
+          // rejected for invalid/unauthorized credentials or explicitly stopped.
+          final errLow = tp.error.toLowerCase();
+          final isFatalAuth = errLow.contains('unauthorized') ||
+              errLow.contains('invalid tunnel') ||
+              errLow.contains('not valid');
+          final isCurrent = identical(_procs[pid], tp);
+          if (isCurrent &&
+              !tp.stopped &&
+              !tp.autoSwitchingProtocol &&
+              !isFatalAuth) {
+            final healthySecs = tp.edgeRegisteredAt != null
+                ? DateTime.now().difference(tp.edgeRegisteredAt!).inSeconds
+                : 0;
+            final nextAttempt =
+                healthySecs >= 60 ? 1 : ((_reconnectAttempts[pid] ?? 0) + 1);
+            _reconnectAttempts[pid] = nextAttempt;
+            final delaySec = _kReconnectBackoffSecs[
+                min(nextAttempt - 1, _kReconnectBackoffSecs.length - 1)];
+            McpLogger.instance.warning(
+              '[TUNNEL WATCHDOG] cloudflared ($pid) exited (code=$rc); scheduling auto-reconnect #$nextAttempt in ${delaySec}s',
+            );
+            StructuredEventBus.instance.emit({
+              'kind': 'info',
+              'badge': '隧道重连',
+              'level': 'WARNING',
+              'summary': '公网隧道异常断开，${delaySec}s 后自动重连（第 $nextAttempt 次）',
+            });
+            _reconnectTimers[pid]?.cancel();
+            final profileSnapshot = Map<String, dynamic>.from(profile);
+            _reconnectTimers[pid] = Timer(Duration(seconds: delaySec), () {
+              _reconnectTimers.remove(pid);
+              if (!identical(_procs[pid], tp) || tp.stopped) return;
+              unawaited(startTunnel(profileSnapshot, localPort));
+            });
+          }
         }),
       );
 
@@ -841,6 +889,8 @@ class TunnelManager {
   }
 
   Future<void> _stopCloudflaredOnly(String profileId) async {
+    _reconnectTimers.remove(profileId)?.cancel();
+    _reconnectAttempts.remove(profileId);
     final tp = _procs.remove(profileId);
     if (tp != null) {
       tp.stopped = true;

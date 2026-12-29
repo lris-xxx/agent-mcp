@@ -12,7 +12,7 @@ import 'package:flutter/services.dart';
 import 'services/console_backend.dart';
 import 'theme/prism_theme.dart';
 import 'views/activity_page.dart';
-import 'views/connected_clients_dialog.dart';
+import 'views/connected_clients_page.dart';
 import 'views/exposure_page.dart';
 import 'views/installer_wizard.dart';
 import 'views/onboarding_wizard_dialog.dart';
@@ -342,7 +342,7 @@ class _ConsoleShellScreenState extends State<ConsoleShellScreen>
   String _version = '3.3.0';
   bool _dashboardMode = false;
 
-  int _tabIndex = 0; // 0: Activity, 1: Sub-MCP, 2: Setup
+  int _tabIndex = 0; // 0: Activity, 1: Sub-MCP, 2: Exposure, 3: Clients, 4: Setup
   bool _sidebarManualCollapsed = false;
   bool _isRunning = false;
   bool _togglingService = false;
@@ -536,7 +536,7 @@ class _ConsoleShellScreenState extends State<ConsoleShellScreen>
     try {
       final auth = await widget.backend.checkAuthState();
       _serverName = (auth['server_name'] ?? widget.backend.activeNode.name).toString();
-      _version = (auth['version'] ?? '3.5.12').toString();
+      _version = (auth['version'] ?? '3.5.14').toString();
       _dashboardMode =
           auth['dashboard_mode'] == true || widget.backend.isRemoteNodeActive;
       _authenticated = auth['authenticated'] == true;
@@ -611,7 +611,7 @@ class _ConsoleShellScreenState extends State<ConsoleShellScreen>
         }
         break;
       case 'connected_clients':
-        _openConnectedClientsDialog();
+        _openConnectedClientsPage();
         break;
       case 'restart':
         await _restartService();
@@ -1118,23 +1118,13 @@ class _ConsoleShellScreenState extends State<ConsoleShellScreen>
     return false;
   }
 
-  void _openConnectedClientsDialog() {
-    unawaited(
-      showConnectedClientsDialog(
-        context,
-        backend: widget.backend,
-        onToast: _showToast,
-        onChanged: () {
-          _lastStatusSignature = '';
-          unawaited(_refreshStatus());
-        },
-      ),
-    );
+  void _openConnectedClientsPage() {
+    _selectTab(3);
   }
 
   void _openAboutAndUpdates() {
     setState(() {
-      _tabIndex = 3;
+      _tabIndex = 4;
       _chromeVisible = true;
       _scrollAccum = 0.0;
     });
@@ -1143,14 +1133,14 @@ class _ConsoleShellScreenState extends State<ConsoleShellScreen>
   }
 
   void _handleReselectActiveTab() {
-    if (_tabIndex == 3 && _setupNavHandle.canHandleBack) {
+    if (_tabIndex == 4 && _setupNavHandle.canHandleBack) {
       HapticFeedback.selectionClick();
       _setupNavHandle.handleBack();
     }
   }
 
   bool _handleSystemBack({required bool isMobile}) {
-    if (_tabIndex == 3 && _setupNavHandle.canHandleBack) {
+    if (_tabIndex == 4 && _setupNavHandle.canHandleBack) {
       HapticFeedback.selectionClick();
       if (!_chromeVisible) {
         setState(() {
@@ -1176,11 +1166,11 @@ class _ConsoleShellScreenState extends State<ConsoleShellScreen>
       _scrollAccum = 0.0;
     });
     if (idx == 1) unawaited(_refreshSubMcps());
-    if (idx == 2) {
+    if (idx == 2 || idx == 3) {
       _lastStatusSignature = '';
       unawaited(_refreshStatus());
     }
-    if (idx == 3) {
+    if (idx == 4) {
       unawaited(_refreshStatus());
       unawaited(_refreshStorage());
     }
@@ -1381,7 +1371,7 @@ class _ConsoleShellScreenState extends State<ConsoleShellScreen>
                     builder: (context, _) {
                       final showHeaderJadeBack = showAuthControls &&
                           isMobileHeader &&
-                          _tabIndex == 3 &&
+                          _tabIndex == 4 &&
                           _setupNavHandle.inMobileSubpage;
                       return AnimatedSwitcher(
                         duration: const Duration(milliseconds: 190),
@@ -1596,7 +1586,7 @@ class _ConsoleShellScreenState extends State<ConsoleShellScreen>
                                 '${int.tryParse('${_connectedClientsSummary['active_count'] ?? 0}') ?? 0} 在线',
                             icon: Icons.verified_user_outlined,
                             dividerBefore: true,
-                            onTap: _openConnectedClientsDialog,
+                            onTap: _openConnectedClientsPage,
                           ),
                           PrismMenuAction(
                             label: '关于与版本更新',
@@ -1919,6 +1909,10 @@ class _ConsoleShellScreenState extends State<ConsoleShellScreen>
         _subMcps.where((s) => s['enabled'] != false).length;
     final activeExposeCount =
         int.tryParse('${_exposureSummary['active_count'] ?? 0}') ?? 0;
+    final activeClientsCount =
+        int.tryParse('${_connectedClientsSummary['active_count'] ?? 0}') ?? 0;
+    final blockedClientsCount =
+        int.tryParse('${_connectedClientsSummary['blocked_count'] ?? 0}') ?? 0;
 
     final rawHosts = (_config['hosts'] as List?)
             ?.map((e) => e.toString().trim())
@@ -2010,6 +2004,19 @@ class _ConsoleShellScreenState extends State<ConsoleShellScreen>
           onToast: _showToast,
         ),
       ),
+      wrapMobilePageGutter(
+        ConnectedClientsPage(
+          key: const ValueKey('page-clients'),
+          backend: widget.backend,
+          topPadding: pageTopInset,
+          extraBottomPadding: pageExtraBottom,
+          onToast: _showToast,
+          onChanged: () {
+            _lastStatusSignature = '';
+            unawaited(_refreshStatus());
+          },
+        ),
+      ),
       ServiceSetupPage(
         key: const ValueKey('page-setup'),
         backend: widget.backend,
@@ -2057,7 +2064,7 @@ class _ConsoleShellScreenState extends State<ConsoleShellScreen>
       listenable: _setupNavHandle,
       builder: (context, child) {
         final canHandleSetupBack =
-            _tabIndex == 3 && _setupNavHandle.canHandleBack;
+            _tabIndex == 4 && _setupNavHandle.canHandleBack;
         final canInterceptBack =
             canHandleSetupBack || (isMobile && _tabIndex != 0);
         return PopScope(
@@ -2324,101 +2331,13 @@ class _ConsoleShellScreenState extends State<ConsoleShellScreen>
                                           expandProgress: t,
                                           enabledSubCount: enabledSubCount,
                                           activeExposeCount: activeExposeCount,
+                                          activeClientsCount:
+                                              activeClientsCount,
+                                          blockedClientsCount:
+                                              blockedClientsCount,
                                           onSelect: _selectTab,
                                         ),
                                         const Spacer(),
-                                        if (showLabels)
-                                          Opacity(
-                                            opacity: labelOpacity,
-                                            child: Padding(
-                                              padding: const EdgeInsets.only(
-                                                bottom: 2,
-                                              ),
-                                              child: Material(
-                                                color: Colors.transparent,
-                                                child: InkWell(
-                                                  onTap:
-                                                      _openConnectedClientsDialog,
-                                                  borderRadius:
-                                                      BorderRadius.circular(999),
-                                                  child: Padding(
-                                                    padding: const EdgeInsets
-                                                        .symmetric(
-                                                      horizontal: 12,
-                                                      vertical: 7.5,
-                                                    ),
-                                                    child: Row(
-                                                      children: [
-                                                        Icon(
-                                                          Icons
-                                                              .verified_user_outlined,
-                                                          size: 15,
-                                                          color: (int.tryParse(
-                                                                        '${_connectedClientsSummary['active_count'] ?? 0}',
-                                                                      ) ??
-                                                                      0) >
-                                                                  0
-                                                              ? c.sage
-                                                              : c.meta,
-                                                        ),
-                                                        const SizedBox(
-                                                          width: 8,
-                                                        ),
-                                                        Expanded(
-                                                          child: Text(
-                                                            '已连接客户端',
-                                                            maxLines: 1,
-                                                            overflow:
-                                                                TextOverflow
-                                                                    .ellipsis,
-                                                            style: sansStyle(
-                                                              c,
-                                                              size: 12.2,
-                                                              weight:
-                                                                  FontWeight
-                                                                      .w500,
-                                                              color: c.muted,
-                                                            ),
-                                                          ),
-                                                        ),
-                                                        Builder(
-                                                          builder: (_) {
-                                                            final active = int
-                                                                    .tryParse(
-                                                                  '${_connectedClientsSummary['active_count'] ?? 0}',
-                                                                ) ??
-                                                                0;
-                                                            final blocked = int
-                                                                    .tryParse(
-                                                                  '${_connectedClientsSummary['blocked_count'] ?? 0}',
-                                                                ) ??
-                                                                0;
-                                                            final txt = blocked >
-                                                                    0
-                                                                ? '$active 在线 · $blocked 拦截'
-                                                                : '$active 在线';
-                                                            return PrismPill(
-                                                              text: txt,
-                                                              fg: blocked > 0
-                                                                  ? c.danger
-                                                                  : (active > 0
-                                                                      ? c.sage
-                                                                      : c.meta),
-                                                              bg: blocked > 0
-                                                                  ? c.dangerBg
-                                                                  : (active > 0
-                                                                      ? c.sageBg
-                                                                      : c.paper2),
-                                                            );
-                                                          },
-                                                        ),
-                                                      ],
-                                                    ),
-                                                  ),
-                                                ),
-                                              ),
-                                            ),
-                                          ),
                                         if (showLabels)
                                           Opacity(
                                             opacity: labelOpacity,
@@ -2894,6 +2813,7 @@ class _ConsoleShellScreenState extends State<ConsoleShellScreen>
                     selectedIndex: _tabIndex,
                     enabledSubCount: enabledSubCount,
                     activeExposeCount: activeExposeCount,
+                    activeClientsCount: activeClientsCount,
                     micaActive: micaActive,
                     collapsed: !_chromeVisible,
                     safeBottom: safeBottom,
@@ -3095,6 +3015,7 @@ class _MobileMorphingJewelDock extends StatefulWidget {
   final int selectedIndex;
   final int enabledSubCount;
   final int activeExposeCount;
+  final int activeClientsCount;
   final bool micaActive;
   final bool collapsed;
   final double safeBottom;
@@ -3108,6 +3029,7 @@ class _MobileMorphingJewelDock extends StatefulWidget {
     required this.selectedIndex,
     required this.enabledSubCount,
     this.activeExposeCount = 0,
+    this.activeClientsCount = 0,
     required this.micaActive,
     this.collapsed = false,
     this.safeBottom = 0,
@@ -3247,12 +3169,14 @@ class _MobileMorphingJewelDockState extends State<_MobileMorphingJewelDock>
     if (mounted) setState(() {});
   }
 
+  static const int _tabCount = 5;
+
   void _updateDragLocalDx(double localDx, double innerWidth, double barWidth) {
-    final slotWidth = innerWidth / 4.0;
+    final slotWidth = innerWidth / _tabCount;
     _fingerNormX = (localDx / barWidth).clamp(0.04, 0.96);
     final relX = localDx - 4.0;
     final rawSlot = (relX / slotWidth) - 0.5;
-    final clamped = rawSlot.clamp(0.0, 3.0);
+    final clamped = rawSlot.clamp(0.0, (_tabCount - 1).toDouble());
     final deltaSlot = clamped - _lensSlotPos;
     _lensVel = (_lensVel * 0.45 + (deltaSlot * 48.0) * 0.55).clamp(-14.0, 14.0);
     _targetSlotPos = clamped;
@@ -3260,7 +3184,7 @@ class _MobileMorphingJewelDockState extends State<_MobileMorphingJewelDock>
     _ensureTicker();
     if (mounted) setState(() {});
 
-    final hoverIdx = clamped.round().clamp(0, 3);
+    final hoverIdx = clamped.round().clamp(0, _tabCount - 1);
     if (hoverIdx != _lastHoverReportedIdx) {
       _lastHoverReportedIdx = hoverIdx;
       HapticFeedback.selectionClick();
@@ -3277,7 +3201,7 @@ class _MobileMorphingJewelDockState extends State<_MobileMorphingJewelDock>
       widget.onReselectActive?.call();
       return;
     }
-    _fingerNormX = ((idx + 0.5) / 4.0).clamp(0.08, 0.92);
+    _fingerNormX = ((idx + 0.5) / _tabCount).clamp(0.08, 0.92);
     widget.onSelect(idx);
   }
 
@@ -3304,6 +3228,12 @@ class _MobileMorphingJewelDockState extends State<_MobileMorphingJewelDock>
         Icons.public_rounded,
         '外网',
         widget.activeExposeCount > 0 ? '${widget.activeExposeCount}' : null,
+      ),
+      (
+        Icons.verified_user_outlined,
+        Icons.verified_user_rounded,
+        '客户端',
+        widget.activeClientsCount > 0 ? '${widget.activeClientsCount}' : null,
       ),
       (Icons.tune_outlined, Icons.tune_rounded, '服务配置', null),
     ];
@@ -3420,7 +3350,7 @@ class _MobileMorphingJewelDockState extends State<_MobileMorphingJewelDock>
                   final barWidth =
                       box.maxWidth.isFinite ? box.maxWidth : 324.0;
                   final innerWidth = math.max(160.0, barWidth - 8.0);
-                  final slotWidth = innerWidth / 4.0;
+                  final slotWidth = innerWidth / _tabCount;
 
                   const miniWidth = 86.0;
                   const miniHeight = 26.0;
@@ -3431,7 +3361,7 @@ class _MobileMorphingJewelDockState extends State<_MobileMorphingJewelDock>
                       (_lensVel.abs() * 0.012).clamp(0.0, 0.09);
                   final endcapProximity = math.max(
                     (0.35 - _lensSlotPos).clamp(0.0, 0.35) / 0.35,
-                    (_lensSlotPos - 2.65).clamp(0.0, 0.35) / 0.35,
+                    (_lensSlotPos - (_tabCount - 1.35)).clamp(0.0, 0.35) / 0.35,
                   );
                   final safeLiftScale =
                       1.0 + 0.075 * tLift * (1.0 - 0.7 * endcapProximity);
@@ -3549,7 +3479,7 @@ class _MobileMorphingJewelDockState extends State<_MobileMorphingJewelDock>
                                 _isPressing = false;
                                 _liftTarget = 0.0;
                                 final snappedIdx =
-                                    _targetSlotPos.round().clamp(0, 3);
+                                    _targetSlotPos.round().clamp(0, _tabCount - 1);
                                 _targetSlotPos = snappedIdx.toDouble();
                                 _lastHoverReportedIdx = snappedIdx;
                                 if (PrismMotion.reduceMotion(context)) {
@@ -4124,6 +4054,8 @@ class _SidebarNavGroup extends StatelessWidget {
   final double expandProgress;
   final int enabledSubCount;
   final int activeExposeCount;
+  final int activeClientsCount;
+  final int blockedClientsCount;
   final ValueChanged<int> onSelect;
 
   const _SidebarNavGroup({
@@ -4131,6 +4063,8 @@ class _SidebarNavGroup extends StatelessWidget {
     required this.expandProgress,
     required this.enabledSubCount,
     this.activeExposeCount = 0,
+    this.activeClientsCount = 0,
+    this.blockedClientsCount = 0,
     required this.onSelect,
   });
 
@@ -4140,6 +4074,9 @@ class _SidebarNavGroup extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final c = PrismPalette.of(context);
+    final clientBadge = blockedClientsCount > 0 && activeClientsCount == 0
+        ? '!$blockedClientsCount'
+        : (activeClientsCount > 0 ? '$activeClientsCount' : null);
     final items = <(IconData, String, String?)>[
       (Icons.bolt_rounded, '活动与调用流', null),
       (
@@ -4151,6 +4088,11 @@ class _SidebarNavGroup extends StatelessWidget {
         Icons.link_rounded,
         '外网与分享',
         activeExposeCount > 0 ? '$activeExposeCount' : null,
+      ),
+      (
+        Icons.verified_user_outlined,
+        '客户端管理',
+        clientBadge,
       ),
       (Icons.tune_rounded, '服务配置', null),
     ];
@@ -4653,7 +4595,7 @@ class _GlobalCommandPaletteDialogState
         title: '前往服务配置（接入入口 / 外网隧道 / 存储清理）',
         hint: '服务配置',
         icon: Icons.tune_rounded,
-        payload: {'action': 'tab', 'index': 3},
+        payload: {'action': 'tab', 'index': 4},
       ),
       (
         title: '前往活动与调用流',

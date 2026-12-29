@@ -4773,7 +4773,7 @@ class _GlobalCommandPaletteDialogState
               ),
               Divider(height: 1, color: c.hairline),
               ConstrainedBox(
-                constraints: const BoxConstraints(maxHeight: 320),
+                constraints: const BoxConstraints(maxHeight: 400),
                 child: entries.isEmpty
                     ? Padding(
                         padding: const EdgeInsets.all(24),
